@@ -1,0 +1,17 @@
+# Build output
+/bin/
+
+# Downloaded sources, encodes, scores, packaged streams. Never committed:
+# sources are large and licensed, and artifacts are reproducible from commands.
+/work/
+
+# Python
+/.venv/
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+
+# Local environment overrides
+/.env

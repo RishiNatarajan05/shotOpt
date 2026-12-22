@@ -1,0 +1,35 @@
+# Postgres backs the job queue from Phase 4 on.
+#
+# Deliberately, only the database runs in a container. Encode and score work
+# runs natively: building an ffmpeg image with libsvtav1 and libvmaf is slow on
+# arm64, and container CPU accounting would sit between the scheduler and the
+# throughput numbers that Phase 6 reports. The tradeoff is recorded in DESIGN.md.
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: shotopt-postgres
+    environment:
+      POSTGRES_USER: shotopt
+      POSTGRES_PASSWORD: shotopt
+      POSTGRES_DB: shotopt
+    ports:
+      # Host port is configurable because 5432 and 5433 are commonly taken by a
+      # local Postgres or another project's container. Override with
+      # SHOTOPT_PG_PORT, and keep workers.database_url in the config in sync.
+      - "${SHOTOPT_PG_PORT:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shotopt -d shotopt"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    command:
+      # Chaos testing in Phase 5 restarts this container mid-run; the defaults
+      # are kept so that durability behaviour is Postgres's out-of-the-box one.
+      - postgres
+      - -c
+      - log_statement=none
+
+volumes:
+  pgdata:

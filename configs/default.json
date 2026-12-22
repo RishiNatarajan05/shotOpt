@@ -1,0 +1,59 @@
+{
+  // ShotOpt run configuration.
+  // Fields omitted here fall back to internal/config.Default().
+  // Anything in this file can change a measured number, so a run is fully
+  // described by this file plus the source hash and the tool versions.
+
+  "tools": {
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe"
+  },
+
+  "encode": {
+    "encoder": "libsvtav1",
+    // Frozen for the entire study. Changing it invalidates every cached
+    // result and every published number.
+    "preset": 6,
+    "pix_fmt": "yuv420p",
+    // Fixed per-encode thread cap so 1-to-8 worker scaling measures the
+    // scheduler, not a varying per-encode thread pool.
+    "threads": 4,
+    // scd=0        : no encoder-side scene cut; shot boundaries come from Phase 1
+    // keyint=-1    : one keyframe at the start of the shot and no others
+    // irefresh-type=2 : closed GOP, so nothing references outside the shot
+    "gop_extra": "scd=0:keyint=-1:irefresh-type=2"
+  },
+
+  "vmaf": {
+    // Fixed-point model: deterministic across machines, unlike the float models.
+    "model_path": "/opt/homebrew/share/libvmaf/model/vmaf_v0.6.1.json",
+    "threads": 4,
+    // Scaler used to return each encode to source resolution before scoring.
+    // Must never vary between arms of a comparison.
+    "upscale_flags": "flags=bicubic"
+  },
+
+  "grid": {
+    "heights": [1080, 720, 540, 360],
+    "crfs": [20, 26, 32, 38, 44, 50]
+  },
+
+  "shots": {
+    "min_frames": 24,
+    "max_frames": 240,
+    "threshold": 27.0
+  },
+
+  "paths": {
+    "work": "work",
+    "sources": "work/sources",
+    "artifacts": "work/artifacts"
+  },
+
+  "workers": {
+    "count": 1,
+    "lease_seconds": 60,
+    "max_retries": 3,
+    "database_url": "postgres://shotopt:shotopt@localhost:5434/shotopt?sslmode=disable"
+  }
+}

@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  go:
+    name: go lint and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l ./cmd ./internal)
+          if [ -n "$out" ]; then
+            echo "these files need gofmt:"; echo "$out"; exit 1
+          fi
+
+      - name: go vet
+        run: |
+          go vet ./...
+          # The ffmpeg-tagged integration tests are not run here (no libsvtav1 or
+          # libvmaf on the runner) but must still compile.
+          go vet -tags ffmpeg ./...
+
+      - name: build
+        run: go build ./...
+
+      # Unit tests here are pure: they parse recorded tool output and check
+      # configuration logic, so they do not need ffmpeg. Anything that must
+      # actually encode or score is a Makefile target run on a real machine,
+      # because GitHub runners carry no libsvtav1 or libvmaf build.
+      - name: unit tests
+        run: go test -race -count=1 ./...
+
+  shell:
+    name: shell script syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning scripts/*.sh
+
+  config:
+    name: config file parses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      # Guards against a committed config that the loader would reject, which
+      # would otherwise only surface on a machine with ffmpeg installed.
+      - name: load configs/default.json
+        run: go run ./cmd/shotopt config -config configs/default.json

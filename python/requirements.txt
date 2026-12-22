@@ -1,0 +1,4 @@
+# Analysis and plotting only. The encode and score pipeline is Go + FFmpeg and
+# does not import any of this.
+numpy==2.5.0
+matplotlib==3.11.0
