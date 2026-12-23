@@ -57,11 +57,29 @@ type Grid struct {
 	CRFs    []int `json:"crfs"`
 }
 
-// Shots bounds shot lengths (Phase 1).
+// Shots configures shot detection (Phase 1). These are passed straight through
+// to python/detect_shots.py, so the manifest's recorded params and this struct
+// cannot drift apart.
 type Shots struct {
-	MinFrames int     `json:"min_frames"`
-	MaxFrames int     `json:"max_frames"`
-	Threshold float64 `json:"threshold"`
+	MinFrames int `json:"min_frames"`
+	MaxFrames int `json:"max_frames"`
+
+	// Window is the rolling-median half-window, in frames, that each frame's
+	// MAFD is judged against.
+	Window int `json:"window"`
+	// Ratio is how far above its local median a frame must sit to be a cut.
+	Ratio float64 `json:"ratio"`
+	// Floor is an absolute MAFD minimum, so a quiet scene's tiny fluctuations
+	// never qualify however exceptional they look in relative terms.
+	Floor float64 `json:"floor"`
+	// MedianFloor bounds the local median from below, keeping the ratio test
+	// meaningful in a static shot where the median is near zero.
+	MedianFloor float64 `json:"median_floor"`
+	// ScoreThreshold applies to scdet's own score, the cross-check signal.
+	ScoreThreshold float64 `json:"score_threshold"`
+	// SuppressGap collapses candidates closer together than this many frames,
+	// keeping only the strongest; a hard cut sets off the frames after it.
+	SuppressGap int `json:"suppress_gap"`
 }
 
 // Paths are filesystem locations, all relative to the repo unless absolute.
@@ -103,7 +121,11 @@ func Default() Config {
 			Heights: []int{1080, 720, 540, 360},
 			CRFs:    []int{20, 26, 32, 38, 44, 50},
 		},
-		Shots: Shots{MinFrames: 24, MaxFrames: 240, Threshold: 27.0},
+		Shots: Shots{
+			MinFrames: 24, MaxFrames: 240,
+			Window: 15, Ratio: 3.0, Floor: 8.0, MedianFloor: 0.5,
+			ScoreThreshold: 10.0, SuppressGap: 24,
+		},
 		Paths: Paths{
 			Work:      "work",
 			Sources:   "work/sources",
@@ -172,6 +194,24 @@ func (c Config) Validate() error {
 	}
 	if c.Shots.MaxFrames < c.Shots.MinFrames {
 		return fmt.Errorf("shots.max_frames (%d) < shots.min_frames (%d)", c.Shots.MaxFrames, c.Shots.MinFrames)
+	}
+	if c.Shots.Window < 1 {
+		return fmt.Errorf("shots.window must be >= 1")
+	}
+	if c.Shots.Ratio <= 1 {
+		return fmt.Errorf("shots.ratio must be > 1; at or below 1 every frame is a cut")
+	}
+	if c.Shots.Floor < 0 {
+		return fmt.Errorf("shots.floor must be >= 0")
+	}
+	if c.Shots.MedianFloor <= 0 {
+		return fmt.Errorf("shots.median_floor must be > 0, or the ratio test divides by zero in a static shot")
+	}
+	if c.Shots.ScoreThreshold < 0 {
+		return fmt.Errorf("shots.score_threshold must be >= 0")
+	}
+	if c.Shots.SuppressGap < 1 {
+		return fmt.Errorf("shots.suppress_gap must be >= 1")
 	}
 	if c.Workers.LeaseSeconds < 1 {
 		return fmt.Errorf("workers.lease_seconds must be >= 1")

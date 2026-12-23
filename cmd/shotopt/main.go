@@ -14,15 +14,18 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/RishiNatarajan05/shotopt/internal/config"
 	"github.com/RishiNatarajan05/shotopt/internal/ffx"
+	"github.com/RishiNatarajan05/shotopt/internal/shots"
 	"github.com/RishiNatarajan05/shotopt/internal/toolver"
 )
 
@@ -47,6 +50,10 @@ func main() {
 		err = cmdSample(ctx, os.Args[2:])
 	case "config":
 		err = cmdConfig(os.Args[2:])
+	case "detect":
+		err = cmdDetect(ctx, os.Args[2:])
+	case "shots":
+		err = cmdShots(os.Args[2:])
 	case "version":
 		fmt.Printf("shotopt %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -70,6 +77,8 @@ usage: shotopt <command> [flags]
 commands:
   config    validate a config file and print the effective settings
   doctor    check machine and toolchain support (SVT-AV1, libvmaf, models)
+  detect    find shot boundaries and write a frame-exact shot manifest
+  shots     validate a shot manifest and summarize it
   sample    encode a short clip with SVT-AV1 and print its measured VMAF
   version   print version
 
@@ -109,8 +118,9 @@ func cmdConfig(argv []string) error {
 	fmt.Printf("svt params : %s\n", cfg.Encode.GOPExtra)
 	fmt.Printf("grid       : heights %v x crfs %v = %d points per shot\n",
 		cfg.Grid.Heights, cfg.Grid.CRFs, cfg.GridSize())
-	fmt.Printf("shots      : %d-%d frames, threshold %.1f\n",
-		cfg.Shots.MinFrames, cfg.Shots.MaxFrames, cfg.Shots.Threshold)
+	fmt.Printf("shots      : %d-%d frames, window %d, ratio %.1f, floor %.1f, score>=%.1f\n",
+		cfg.Shots.MinFrames, cfg.Shots.MaxFrames, cfg.Shots.Window,
+		cfg.Shots.Ratio, cfg.Shots.Floor, cfg.Shots.ScoreThreshold)
 	fmt.Printf("vmaf       : %s, %d threads, upscale %s\n",
 		cfg.VMAF.ModelPath, cfg.VMAF.Threads, cfg.VMAF.UpscaleFlags)
 	fmt.Printf("workers    : %d, lease %ds, max retries %d\n",
@@ -212,6 +222,169 @@ func cmdDoctor(ctx context.Context, argv []string) error {
 	}
 	fmt.Println("result  : ready")
 	return nil
+}
+
+// ---------------------------------------------------------------- detect
+
+// cmdDetect runs the Python detector with the settings from config, then loads
+// the manifest back through internal/shots.
+//
+// Validating here, in a different language from the one that wrote the file, is
+// deliberate: the coverage guarantee is the thing every later phase depends on,
+// and a bug in the detector's own assertion would otherwise go unnoticed. The
+// command fails if the manifest it just produced does not validate.
+func cmdDetect(ctx context.Context, argv []string) error {
+	fs := flag.NewFlagSet("detect", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config JSON")
+	input := fs.String("input", "", "source video (required)")
+	output := fs.String("output", "", "manifest path (default <paths.artifacts>/shots.json)")
+	python := fs.String("python", "python3", "python interpreter")
+	script := fs.String("script", "python/detect_shots.py", "path to the detector")
+	noHash := fs.Bool("no-hash", false, "skip the source content hash (faster, but the manifest cannot key a Phase 2 cache)")
+	verbose := fs.Bool("v", false, "echo the detector command line")
+	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+	if *input == "" {
+		return fmt.Errorf("-input is required")
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	out := *output
+	if out == "" {
+		out = filepath.Join(cfg.Paths.Artifacts, "shots.json")
+	}
+
+	args := []string{
+		*script,
+		"--input", *input,
+		"--output", out,
+		"--min-frames", strconv.Itoa(cfg.Shots.MinFrames),
+		"--max-frames", strconv.Itoa(cfg.Shots.MaxFrames),
+		"--window", strconv.Itoa(cfg.Shots.Window),
+		"--ratio", formatFloat(cfg.Shots.Ratio),
+		"--floor", formatFloat(cfg.Shots.Floor),
+		"--median-floor", formatFloat(cfg.Shots.MedianFloor),
+		"--score-threshold", formatFloat(cfg.Shots.ScoreThreshold),
+		"--suppress-gap", strconv.Itoa(cfg.Shots.SuppressGap),
+		"--ffmpeg", cfg.Tools.FFmpeg,
+		"--ffprobe", cfg.Tools.FFprobe,
+	}
+	if *noHash {
+		args = append(args, "--no-hash")
+	}
+
+	if *verbose {
+		fmt.Fprintln(os.Stderr, "+ "+ffx.CommandString(*python, args))
+	}
+	cmd := exec.CommandContext(ctx, *python, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("detector: %w", err)
+	}
+
+	m, err := shots.Load(out)
+	if err != nil {
+		return fmt.Errorf("the detector wrote a manifest that failed validation: %w", err)
+	}
+	fmt.Printf("validated: %d shots tile all %d frames with no gap or overlap\n",
+		len(m.Shots), m.TotalFrames())
+	return nil
+}
+
+// ---------------------------------------------------------------- shots
+
+func cmdShots(argv []string) error {
+	fs := flag.NewFlagSet("shots", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config JSON")
+	manifest := fs.String("manifest", "", "manifest path (default <paths.artifacts>/shots.json)")
+	asJSON := fs.Bool("json", false, "emit the manifest as JSON after validating it")
+	list := fs.Bool("list", false, "list every shot")
+	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	path := *manifest
+	if path == "" {
+		path = filepath.Join(cfg.Paths.Artifacts, "shots.json")
+	}
+
+	m, err := shots.Load(path)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(os.Stdout, m)
+	}
+
+	lo, mid, hi := m.LengthStats()
+	reasons := m.CountByReason()
+	fps := m.Source.FPS()
+
+	fmt.Printf("manifest : %s (%s)\n", path, m.Schema)
+	fmt.Printf("source   : %s\n", m.Source.Path)
+	fmt.Printf("           %dx%d, %d/%d fps, %d frames, sha256 %s\n",
+		m.Source.Width, m.Source.Height, m.Source.FPSNum, m.Source.FPSDen,
+		m.Source.Frames, shortHash(m.Source.SHA256))
+	fmt.Printf("detector : %s, %.1fs\n", m.Detector.Name, m.Detector.WallSeconds)
+	fmt.Printf("shots    : %d, covering all %d frames with no gap or overlap\n",
+		len(m.Shots), m.TotalFrames())
+	fmt.Printf("lengths  : min %d, median %d, max %d frames", lo, mid, hi)
+	if fps > 0 {
+		fmt.Printf(" (%.2fs / %.2fs / %.2fs)", float64(lo)/fps, float64(mid)/fps, float64(hi)/fps)
+	}
+	fmt.Println()
+	fmt.Printf("starts   : %d detected cuts, %d forced by max_frames, %d at frame 0\n",
+		reasons[shots.ReasonCut], reasons[shots.ReasonMaxSplit], reasons[shots.ReasonStart])
+
+	if low := m.LowConfidence(); len(low) > 0 {
+		fmt.Printf("review   : %d boundaries only one signal agreed with:", len(low))
+		for _, s := range low {
+			fmt.Printf(" f%d", s.StartFrame)
+		}
+		fmt.Println()
+	} else {
+		fmt.Println("review   : no low-confidence boundaries; both signals agreed on every cut")
+	}
+	fmt.Printf("phase 2  : %d encode jobs at the configured grid of %d points\n",
+		m.EncodeJobCount(cfg.GridSize()), cfg.GridSize())
+
+	if *list {
+		fmt.Println()
+		fmt.Printf("  %-4s %-8s %-8s %-7s %-7s %-10s %-6s %s\n",
+			"idx", "start", "end", "frames", "sec", "reason", "conf", "mafd")
+		for _, s := range m.Shots {
+			fmt.Printf("  %-4d %-8d %-8d %-7d %-7.2f %-10s %-6s %.2f\n",
+				s.Index, s.StartFrame, s.EndFrame, s.Frames,
+				s.DurationSec(m.Source), s.StartReason, s.Confidence, s.MAFD)
+		}
+	}
+	return nil
+}
+
+func shortHash(h string) string {
+	if len(h) < 12 {
+		if h == "" {
+			return "(not computed)"
+		}
+		return h
+	}
+	return h[:12] + "..."
+}
+
+// formatFloat renders a config float for the detector's command line without
+// scientific notation or a trailing ".0" that argparse would still accept but
+// that makes the echoed command harder to read.
+func formatFloat(f float64) string {
+	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
 // ---------------------------------------------------------------- sample

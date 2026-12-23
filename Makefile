@@ -16,6 +16,9 @@ SOURCE_MODE  ?= png
 START_FRAME  ?= 4800
 CLIP_FRAMES  ?= 2880
 CLIP         ?= work/sources/tos_$(SOURCE_MODE)_f$(START_FRAME)+$(CLIP_FRAMES).mkv
+ARTIFACTS    ?= work/artifacts
+MANIFEST     ?= $(ARTIFACTS)/shots.json
+SHEET        ?= $(ARTIFACTS)/contact_sheet.png
 
 .DEFAULT_GOAL := help
 
@@ -28,9 +31,20 @@ build:
 	@mkdir -p bin
 	$(GO) build -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/shotopt
 
-## test: run unit tests
-test:
+## test: run Go and Python unit tests
+test: test-go test-python
+
+## test-go: run Go unit tests
+test-go:
 	$(GO) test $(PKG)
+
+## test-python: run the detector's unit tests (stdlib unittest, no deps)
+test-python:
+	python3 -m unittest discover -s python -p 'test_*.py'
+
+## test-ffmpeg: run integration tests that need a real libsvtav1 + libvmaf build
+test-ffmpeg:
+	$(GO) test -tags ffmpeg -count=1 ./internal/ffx/
 
 ## test-race: run unit tests with the race detector
 test-race:
@@ -53,6 +67,30 @@ doctor: build
 ## source: download the CC-BY test source and cut the test clip
 source:
 	./scripts/fetch_source.sh --mode $(SOURCE_MODE) --start-frame $(START_FRAME) --frames $(CLIP_FRAMES)
+
+## detect: PHASE 1 - find shot boundaries and write work/artifacts/shots.json
+detect: build
+	@test -s "$(CLIP)" || { echo "missing $(CLIP); run 'make source' first"; exit 1; }
+	./$(BIN) detect -config $(CONFIG) -input "$(CLIP)" -v
+
+## shots: validate the shot manifest and summarize it
+shots: build
+	./$(BIN) shots -config $(CONFIG)
+
+## shots-list: validate the manifest and list every shot
+shots-list: build
+	./$(BIN) shots -config $(CONFIG) -list
+
+## contact-sheet: PHASE 1 ACCEPTANCE - render every cut for visual review
+contact-sheet:
+	@test -s "$(MANIFEST)" || { echo "missing $(MANIFEST); run 'make detect' first"; exit 1; }
+	python3 python/contact_sheet.py --manifest "$(MANIFEST)" --output "$(SHEET)"
+
+## contact-sheet-review: render only the boundaries the two signals disagreed on
+contact-sheet-review:
+	@test -s "$(MANIFEST)" || { echo "missing $(MANIFEST); run 'make detect' first"; exit 1; }
+	python3 python/contact_sheet.py --manifest "$(MANIFEST)" \
+		--output "$(ARTIFACTS)/contact_sheet_review.png" --low-confidence-only
 
 ## sample: PHASE 0 ACCEPTANCE - encode 5 s with SVT-AV1 and print its VMAF
 sample: build
@@ -94,4 +132,6 @@ clean:
 distclean: clean
 	rm -rf work .venv
 
-.PHONY: help build test test-race lint fmt doctor source sample sample-json db-up db-down db-reset venv clean distclean
+.PHONY: help build test test-go test-python test-ffmpeg test-race lint fmt doctor source \
+	detect shots shots-list contact-sheet contact-sheet-review \
+	sample sample-json db-up db-down db-reset venv clean distclean

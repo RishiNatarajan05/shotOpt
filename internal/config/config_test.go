@@ -48,16 +48,22 @@ func TestLoadRejectsUnknownField(t *testing.T) {
 
 func TestValidateRejectsBadValues(t *testing.T) {
 	cases := map[string]func(*Config){
-		"preset too high":  func(c *Config) { c.Encode.Preset = 99 },
-		"zero threads":     func(c *Config) { c.Encode.Threads = 0 },
-		"empty heights":    func(c *Config) { c.Grid.Heights = nil },
-		"empty crfs":       func(c *Config) { c.Grid.CRFs = nil },
-		"odd height":       func(c *Config) { c.Grid.Heights = []int{1081} },
-		"crf out of range": func(c *Config) { c.Grid.CRFs = []int{64} },
-		"max below min":    func(c *Config) { c.Shots.MaxFrames = c.Shots.MinFrames - 1 },
-		"zero lease":       func(c *Config) { c.Workers.LeaseSeconds = 0 },
-		"negative retries": func(c *Config) { c.Workers.MaxRetries = -1 },
-		"no encoder":       func(c *Config) { c.Encode.Encoder = "" },
+		"preset too high":          func(c *Config) { c.Encode.Preset = 99 },
+		"zero threads":             func(c *Config) { c.Encode.Threads = 0 },
+		"empty heights":            func(c *Config) { c.Grid.Heights = nil },
+		"empty crfs":               func(c *Config) { c.Grid.CRFs = nil },
+		"odd height":               func(c *Config) { c.Grid.Heights = []int{1081} },
+		"crf out of range":         func(c *Config) { c.Grid.CRFs = []int{64} },
+		"max below min":            func(c *Config) { c.Shots.MaxFrames = c.Shots.MinFrames - 1 },
+		"zero lease":               func(c *Config) { c.Workers.LeaseSeconds = 0 },
+		"zero window":              func(c *Config) { c.Shots.Window = 0 },
+		"ratio of one":             func(c *Config) { c.Shots.Ratio = 1.0 },
+		"negative floor":           func(c *Config) { c.Shots.Floor = -1 },
+		"zero median floor":        func(c *Config) { c.Shots.MedianFloor = 0 },
+		"negative score threshold": func(c *Config) { c.Shots.ScoreThreshold = -1 },
+		"zero suppress gap":        func(c *Config) { c.Shots.SuppressGap = 0 },
+		"negative retries":         func(c *Config) { c.Workers.MaxRetries = -1 },
+		"no encoder":               func(c *Config) { c.Encode.Encoder = "" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

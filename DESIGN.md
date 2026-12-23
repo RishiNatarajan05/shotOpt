@@ -252,6 +252,119 @@ were dropped, rather than silently encoding upscaled video. Unresolved question
 carried into Phase 2: whether to clamp, or to express the grid as fractions of
 the source height (1.0, 0.67, 0.5, 0.33) so that it adapts to any aspect ratio.
 
+### D15. Detection signal from FFmpeg, decisions from this project
+
+Shot detection reads FFmpeg's `scdet` filter, run as
+`scdet=threshold=0:sc_pass=1`, which emits a mean absolute frame difference
+(MAFD) for **every** frame rather than only for the frames it judges to be
+cuts. Everything downstream of that array -- where a cut is, how short a shot
+may be, how a long shot is divided, and the guarantee that the shots tile the
+source exactly -- is implemented in `python/detect_shots.py`.
+
+The alternative considered was PySceneDetect. It was rejected: it would add a
+substantial dependency plus OpenCV, and it would replace only the thresholding,
+while the part carrying the correctness guarantee (length enforcement and
+coverage) would still have to be written here. Keeping the whole decision path
+in this repo also makes it testable on synthetic signals, with no video and no
+FFmpeg, which is why the detector's 40 unit tests run in 0.09 s in CI.
+
+*Tradeoff:* gradual transitions (dissolves, fades) produce a low broad bump
+rather than a spike and are not detected as cuts. They are not silently
+mishandled -- see D17 -- but they are not handled either.
+
+### D16. Adaptive rolling-median threshold, not a global one
+
+A frame is a cut candidate when it clears two tests at once:
+
+1. an absolute MAFD floor, so a quiet scene's small fluctuations never qualify
+   however exceptional they look in relative terms, and
+2. a ratio against the **median** of a rolling window around it, excluding
+   itself.
+
+The median rather than the mean: a cut is by definition an outlier, and a mean
+over a window containing it is dragged towards it, making a real cut look less
+exceptional than it is. Excluding the index under test removes that
+contamination entirely. A `median_floor` keeps the ratio meaningful in a static
+shot, where a local median near zero would otherwise make any ratio pass.
+
+The purpose of the ratio test is sustained high motion: a handheld action
+sequence sits above any sensible absolute floor for hundreds of frames, and a
+global threshold reads that as a continuous run of cuts. The ratio asks whether
+a frame is exceptional *for its neighbourhood*, which is the question that
+actually distinguishes a cut.
+
+Measured on the test clip, the parameter choice barely matters -- window 15 to
+48 and ratio 3.0 to 4.0 all produce the same 24 boundaries. That is a property
+of this content, not evidence the design is unnecessary; Phase 6's other
+content types are where it has to earn its place, and that is where it will be
+re-measured.
+
+### D17. Two signals, and disagreement is reported rather than resolved
+
+Alongside the adaptive rule, `scdet`'s own `score` (which subtracts a running
+MAFD level) is thresholded independently. The union of the two is taken as the
+boundary set, and each boundary records whether both signals fired (`high`) or
+only one (`low`).
+
+There is no ground truth here, so agreement between two independently derived
+verdicts is the only confidence signal available without hand-labelling. It is
+written into the manifest and surfaced by `shotopt shots` and by
+`make contact-sheet-review`, which renders only the disputed cuts. A dissolve
+that one signal catches weakly is therefore flagged for the eye rather than
+quietly accepted or quietly dropped.
+
+On the test clip the two signals agreed on all 24 cuts and disagreed on none.
+Reported here because it is the honest result: on this content the adaptive
+rule buys nothing over `scdet`'s built-in score. Its claim is
+content-independence, which this clip does not test.
+
+### D18. Asymmetric cost of detection errors
+
+A **missed** cut is expensive: a shot spanning two scenes receives one encode
+setting, and the premise of per-shot optimisation breaks for that shot. A
+**spurious** cut is cheap: two adjacent segments are optimised separately,
+costing one extra keyframe. Detection is therefore tuned for recall, and the
+false positives it admits are paid for in Phase 2's measured bitrate rather
+than hidden.
+
+### D19. Length enforcement is deterministic and recorded
+
+A shot shorter than `min_frames` is removed by dropping one of the two
+boundaries enclosing it -- the weaker of the two by detection strength, with
+ties broken towards the later boundary. The shot merges into whichever side it
+is less clearly separated from. Frame 0 is not a droppable boundary, so a short
+first shot can only merge forward.
+
+A shot longer than `max_frames` is divided into equal parts. The part count is
+reduced if an even division would produce a piece below `min_frames`, because
+honouring `max_frames` is not worth violating `min_frames`; in that case
+`max_frames` is left exceeded rather than silently satisfied.
+
+Inserted boundaries are marked `max_split` in the manifest, so a consumer can
+always tell a detected scene change from a subdivision this program chose. On
+the test clip 4 of the 28 shots start at a `max_split` boundary, and the
+contact sheet confirms those four pairs are visually continuous while the
+detected cuts are not.
+
+### D20. The tiling invariant is checked twice, in two languages
+
+`shots.json` must satisfy: ordered, contiguous, first shot starts at frame 0,
+last shot ends at the source frame count, no gap, no overlap, and the frame
+counts sum to the source total. Phase 2 encodes each shot independently and
+Phase 3 concatenates the chosen encodes, so a gap drops frames from the output
+and an overlap duplicates them.
+
+It is asserted in Python when the manifest is written, and verified again in Go
+by `internal/shots.Validate` when it is loaded. The duplication is deliberate:
+a bug in the detector's own assertion would otherwise go unnoticed, and the Go
+side is a consumer that did not write the file and has no reason to trust it.
+`shotopt detect` fails if the manifest it just produced does not validate.
+
+The Python side additionally carries a property test: 200 random signals with
+random `min_frames` and `max_frames`, each asserting the invariant on the
+output. Unknown JSON fields are rejected on load, so a manifest from a
+different detector version fails loudly instead of being partly understood.
+
 ---
 
 ## 5. Phase 0 measurements
@@ -286,19 +399,59 @@ distributes score jobs as well as encode jobs.
 
 ---
 
-## 6. Phase status
+## 6. Phase 1 measurements
+
+**Test source:** the Phase 0 clip -- Tears of Steel frames 4800-7679, FFV1
+lossless, 1920x800, 24 fps, 2880 frames.
+
+Reproduce with `make detect && make shots && make contact-sheet`.
+
+| measurement | value |
+|---|---|
+| MAFD values extracted | 2880 (one per frame, one decode pass) |
+| adaptive rule candidates | 24 |
+| `scdet` score candidates | 24 |
+| candidates both signals agreed on | 24 |
+| candidates only one signal found | 0 |
+| boundaries dropped for `min_frames` | 1 |
+| boundaries added for `max_frames` | 4 |
+| **shots** | **28, covering all 2880 frames** |
+| shot length min / median / max | 24 / 98 / 228 frames (1.00 / 4.08 / 9.50 s) |
+| detector wall time | 95.5 s |
+| contact sheet (27 boundaries) | 14.7 s |
+
+The dropped boundary is a cut detected on frame 2879, the final frame of the
+clip, which would have left a 1-frame shot. The 4 added boundaries subdivide
+one 759-frame stretch that exceeds `max_frames`.
+
+MAFD distribution on this clip, which is what the thresholds were set against:
+median 2.55, p90 8.70, p99 13.17, max 23.31. Detected cuts sit at 16.2 to 23.3.
+
+The 95.5 s is dominated by three full decode passes of a 2.4 GB lossless file
+(frame count, scdet, and the SHA-256 read), not by the detection logic. It is
+left unoptimised because Phase 4 runs detection once per source as a single DAG
+node, where it is not the bottleneck; `--no-hash` removes one pass for runs that
+do not need a Phase 2 cache key.
+
+**One false-positive mode observed and handled:** frame 375 carries MAFD 17.3,
+high enough to look like a cut, two frames after the genuine cut at 373. It is
+the new shot's second frame still differing sharply from the old one. Neighbour
+suppression over a 24-frame window keeps only the strongest frame of such a run,
+and 375 is correctly discarded.
+
+## 7. Phase status
 
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | environment, repo, CI, source fetch, sample encode+score | complete |
-| 1 | shot detection with a frame-exact manifest | not started |
+| 1 | shot detection with a frame-exact manifest | complete |
 | 2 | encode grid, VMAF scoring, content-addressed cache | not started |
 | 3 | convex hull, Lagrangian optimiser, HLS packaging, BD-rate | not started |
 | 4 | Postgres job DAG, leases, fencing, retries | not started |
 | 5 | chaos testing and invariant checks | not started |
 | 6 | benchmarks across content types, README | not started |
 
-## 7. Known limitations (carried forward, not hidden)
+## 8. Known limitations (carried forward, not hidden)
 
 - VMAF is one metric and a model; it does not capture banding or temporal
   artifacts well. Results are stated as VMAF results, not as "quality" results.
@@ -306,6 +459,11 @@ distributes score jobs as well as encode jobs.
   encoders without re-measuring.
 - Per-shot encoding forces a keyframe per shot; very short shots pay
   disproportionately for it.
+- Dissolves and fades are not detected as shot boundaries. A gradual transition
+  becomes part of whichever shot it falls in, which costs bitrate on that shot.
+- Shot detection has no ground truth here. Correctness is argued from the tiling
+  invariant (proved), agreement between two independent signals (measured), and
+  visual review of every cut (the contact sheet) -- not from a labelled dataset.
 - The search itself is expensive. Phase 6 reports the total compute cost of the
   grid alongside the savings it finds, because savings without that cost is half
   a result.

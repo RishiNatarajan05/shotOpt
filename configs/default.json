@@ -39,9 +39,27 @@
   },
 
   "shots": {
+    // Shot length bounds. A shot shorter than min_frames is merged into a
+    // neighbour; one longer than max_frames is split into equal parts.
     "min_frames": 24,
     "max_frames": 240,
-    "threshold": 27.0
+
+    // Adaptive detection over FFmpeg scdet's per-frame MAFD signal.
+    // window      : rolling-median half-window, in frames
+    // ratio       : how far above its local median a cut must stand
+    // floor       : absolute MAFD minimum for a candidate
+    // median_floor: lower bound on the local median, for static shots
+    "window": 15,
+    "ratio": 3.0,
+    "floor": 8.0,
+    "median_floor": 0.5,
+
+    // scdet's own score, used as an independent cross-check. Boundaries the
+    // two signals disagree on are flagged low confidence, not discarded.
+    "score_threshold": 10.0,
+
+    // Collapse candidates closer together than this, keeping the strongest.
+    "suppress_gap": 24
   },
 
   "paths": {
