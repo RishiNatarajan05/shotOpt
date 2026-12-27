@@ -20,6 +20,8 @@ type Config struct {
 	Encode  Encode  `json:"encode"`
 	VMAF    VMAF    `json:"vmaf"`
 	Grid    Grid    `json:"grid"`
+	Ladder  Ladder  `json:"ladder"`
+	Opt     Opt     `json:"optimize"`
 	Shots   Shots   `json:"shots"`
 	Paths   Paths   `json:"paths"`
 	Workers Workers `json:"workers"`
@@ -122,6 +124,49 @@ func (c Config) ResolveGrid(srcW, srcH int) ([]GridPoint, error) {
 // both dimensions. Rounding down never pushes a rung above the source.
 func evenDown(v int) int { return v - v%2 }
 
+// Ladder is the fixed-ladder baseline (Phase 3): a list of rungs chosen in
+// advance and applied to any content, the way a conventional streaming ladder
+// is. Each rung is one point on the baseline's rate-quality curve.
+//
+// The pairing of a CRF to each resolution is a judgment call. It was made
+// before looking at any measurement, with equal CRF steps between adjacent
+// rungs, because the point of this baseline is to be content-independent. It
+// is in the config so the sensitivity of BD-rate to that choice can be
+// measured rather than argued about.
+type Ladder struct {
+	Rungs []LadderRung `json:"rungs"`
+}
+
+// LadderRung is one fixed rung: a resolution and the CRF always used at it.
+type LadderRung struct {
+	Fraction float64 `json:"fraction"`
+	CRF      int     `json:"crf"`
+}
+
+// Opt configures the per-shot optimizer (Phase 3).
+type Opt struct {
+	// TargetVMAF is the headline operating point: the frame-weighted mean VMAF
+	// the Lagrangian search aims for.
+	TargetVMAF float64 `json:"target_vmaf"`
+
+	// SweepVMAF are the operating points the BD-rate curve is built from.
+	// Sweeping quality rather than rate matches how BD-rate is defined -- the
+	// rate needed at equal quality -- so the overlapping-quality-range rule
+	// falls out of the sweep instead of being reconstructed afterwards.
+	SweepVMAF []float64 `json:"sweep_vmaf"`
+
+	// BisectIterations bounds the search for the Lagrange multiplier. Each
+	// iteration halves the bracket, so this is a precision setting, not a
+	// termination risk: the loop always ends.
+	BisectIterations int `json:"bisect_iterations"`
+
+	// Tolerance is how close to the target counts as hitting it. A target
+	// between two hull vertices is not exactly reachable at any multiplier
+	// (see DESIGN.md on the duality gap), so the optimizer reports what it
+	// actually achieved rather than pretending to have hit the target.
+	Tolerance float64 `json:"tolerance"`
+}
+
 // Shots configures shot detection (Phase 1). These are passed straight through
 // to python/detect_shots.py, so the manifest's recorded params and this struct
 // cannot drift apart.
@@ -187,6 +232,22 @@ func Default() Config {
 			// 1080/720/540/360 ladder expressed so it holds on any source.
 			Fractions: []float64{1.0, 2.0 / 3.0, 0.5, 1.0 / 3.0},
 			CRFs:      []int{20, 26, 32, 38, 44, 50},
+		},
+		Ladder: Ladder{
+			// Equal CRF steps down the ladder, top rung at a conventional
+			// default quality. Chosen without reference to any measurement.
+			Rungs: []LadderRung{
+				{Fraction: 1.0, CRF: 26},
+				{Fraction: 2.0 / 3.0, CRF: 32},
+				{Fraction: 0.5, CRF: 38},
+				{Fraction: 1.0 / 3.0, CRF: 44},
+			},
+		},
+		Opt: Opt{
+			TargetVMAF:       93.0,
+			SweepVMAF:        []float64{75, 80, 85, 90, 93, 95},
+			BisectIterations: 80,
+			Tolerance:        0.01,
 		},
 		Shots: Shots{
 			MinFrames: 24, MaxFrames: 240,
@@ -255,6 +316,42 @@ func (c Config) Validate() error {
 		if q < 0 || q > 63 {
 			return fmt.Errorf("grid.crfs: %d out of SVT-AV1 range 0..63", q)
 		}
+	}
+	if len(c.Ladder.Rungs) < 4 {
+		return fmt.Errorf("ladder.rungs has %d entries; BD-rate's cubic fit needs at least 4 points", len(c.Ladder.Rungs))
+	}
+	seenRung := map[float64]bool{}
+	for _, r := range c.Ladder.Rungs {
+		if r.Fraction <= 0 || r.Fraction > 1 {
+			return fmt.Errorf("ladder.rungs: fraction %g must be in (0, 1]", r.Fraction)
+		}
+		if r.CRF < 0 || r.CRF > 63 {
+			return fmt.Errorf("ladder.rungs: crf %d out of SVT-AV1 range 0..63", r.CRF)
+		}
+		if seenRung[r.Fraction] {
+			return fmt.Errorf("ladder.rungs: fraction %g appears twice; a ladder has one CRF per rung", r.Fraction)
+		}
+		seenRung[r.Fraction] = true
+	}
+	if c.Opt.TargetVMAF <= 0 || c.Opt.TargetVMAF > 100 {
+		return fmt.Errorf("optimize.target_vmaf %g outside 0..100", c.Opt.TargetVMAF)
+	}
+	if len(c.Opt.SweepVMAF) < 4 {
+		return fmt.Errorf("optimize.sweep_vmaf has %d points; BD-rate's cubic fit needs at least 4", len(c.Opt.SweepVMAF))
+	}
+	for i, v := range c.Opt.SweepVMAF {
+		if v <= 0 || v > 100 {
+			return fmt.Errorf("optimize.sweep_vmaf[%d] = %g outside 0..100", i, v)
+		}
+		if i > 0 && v <= c.Opt.SweepVMAF[i-1] {
+			return fmt.Errorf("optimize.sweep_vmaf must increase; %g follows %g", v, c.Opt.SweepVMAF[i-1])
+		}
+	}
+	if c.Opt.BisectIterations < 1 {
+		return fmt.Errorf("optimize.bisect_iterations must be >= 1")
+	}
+	if c.Opt.Tolerance <= 0 {
+		return fmt.Errorf("optimize.tolerance must be > 0")
 	}
 	if c.Shots.MinFrames < 1 {
 		return fmt.Errorf("shots.min_frames must be >= 1")

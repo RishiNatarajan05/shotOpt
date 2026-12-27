@@ -595,3 +595,49 @@ func (r Runner) Extract(ctx context.Context, spec ExtractSpec) (EncodeResult, er
 		CommandLine: CommandString(r.FFmpeg, args),
 	}, nil
 }
+
+// FMP4Spec describes remuxing one encode into a fragmented-MP4 HLS segment.
+type FMP4Spec struct {
+	Input string
+	// Dir receives init.mp4, seg_0.m4s and a throwaway playlist describing
+	// them. The caller renames them into their final places.
+	Dir string
+}
+
+// SegmentFMP4 remuxes an encode into a single fragmented-MP4 segment with its
+// own initialisation segment, using ffmpeg's HLS muxer.
+//
+// The video is copied, never re-encoded: the bitstream in the segment is the
+// one that was measured, so the VMAF score attached to it still describes what
+// a viewer receives.
+//
+// The muxer is asked for one segment per call with a very long segment time.
+// A shot is the unit the optimizer reasons about, and letting the muxer split
+// it further would place a segment boundary where no keyframe was planned,
+// since Phase 2 puts exactly one keyframe at the start of each shot.
+func (r Runner) SegmentFMP4(ctx context.Context, spec FMP4Spec) (playlist string, err error) {
+	if err := os.MkdirAll(spec.Dir, 0o755); err != nil {
+		return "", err
+	}
+	playlist = filepath.Join(spec.Dir, "s.m3u8")
+	args := []string{
+		"-hide_banner", "-v", "error", "-nostdin", "-y",
+		"-i", spec.Input,
+		"-c:v", "copy", "-an", "-sn", "-dn",
+		"-f", "hls",
+		"-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_list_size", "0",
+		"-hls_time", "99999",
+		"-hls_playlist_type", "vod",
+		"-hls_segment_filename", filepath.Join(spec.Dir, "seg_%d.m4s"),
+		playlist,
+	}
+	// The muxer rebases every output it writes to decode time zero, and no
+	// option changes that across separate invocations. internal/pack places
+	// the finished segments on a shared timeline afterwards; see fmp4.go.
+	if _, err := r.run(ctx, r.FFmpeg, args); err != nil {
+		return "", err
+	}
+	return playlist, nil
+}

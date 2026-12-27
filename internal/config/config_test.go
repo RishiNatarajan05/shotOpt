@@ -53,6 +53,17 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		"empty fractions":          func(c *Config) { c.Grid.Fractions = nil },
 		"empty crfs":               func(c *Config) { c.Grid.CRFs = nil },
 		"fraction above 1":         func(c *Config) { c.Grid.Fractions = []float64{1.5} },
+		"too few ladder rungs":     func(c *Config) { c.Ladder.Rungs = c.Ladder.Rungs[:3] },
+		"ladder rung above source": func(c *Config) { c.Ladder.Rungs[0].Fraction = 1.5 },
+		"ladder rung crf range":    func(c *Config) { c.Ladder.Rungs[0].CRF = 64 },
+		"duplicate ladder rung":    func(c *Config) { c.Ladder.Rungs[1].Fraction = c.Ladder.Rungs[0].Fraction },
+		"target vmaf above 100":    func(c *Config) { c.Opt.TargetVMAF = 101 },
+		"target vmaf at zero":      func(c *Config) { c.Opt.TargetVMAF = 0 },
+		"too few sweep points":     func(c *Config) { c.Opt.SweepVMAF = []float64{80, 90, 95} },
+		"unsorted sweep":           func(c *Config) { c.Opt.SweepVMAF = []float64{80, 75, 90, 95} },
+		"sweep point above 100":    func(c *Config) { c.Opt.SweepVMAF = []float64{80, 85, 90, 101} },
+		"no bisect iterations":     func(c *Config) { c.Opt.BisectIterations = 0 },
+		"zero tolerance":           func(c *Config) { c.Opt.Tolerance = 0 },
 		"fraction at zero":         func(c *Config) { c.Grid.Fractions = []float64{0} },
 		"crf out of range":         func(c *Config) { c.Grid.CRFs = []int{64} },
 		"max below min":            func(c *Config) { c.Shots.MaxFrames = c.Shots.MinFrames - 1 },
@@ -198,5 +209,44 @@ func TestLoadEmptyPathReturnsDefaults(t *testing.T) {
 	}
 	if cfg.Encode.Preset != Default().Encode.Preset {
 		t.Error("Load(\"\") must return defaults unchanged")
+	}
+}
+
+// Every ladder rung must have been measured, or the fixed-ladder baseline
+// would be asking for an encode the grid never produced.
+func TestLadderRungsAreAllInTheGrid(t *testing.T) {
+	cfg := Default()
+	grid := map[float64]bool{}
+	for _, f := range cfg.Grid.Fractions {
+		grid[f] = true
+	}
+	for _, r := range cfg.Ladder.Rungs {
+		if !grid[r.Fraction] {
+			t.Errorf("ladder rung at fraction %g is not in grid.fractions %v", r.Fraction, cfg.Grid.Fractions)
+		}
+	}
+}
+
+// The committed config file and the built-in defaults must agree, or a run
+// described by one is not the run the other performs.
+func TestCommittedConfigMatchesDefaults(t *testing.T) {
+	got, err := Load("../../configs/default.json")
+	if err != nil {
+		t.Fatalf("load configs/default.json: %v", err)
+	}
+	want := Default()
+	if got.Opt.TargetVMAF != want.Opt.TargetVMAF {
+		t.Errorf("target_vmaf: file %g, default %g", got.Opt.TargetVMAF, want.Opt.TargetVMAF)
+	}
+	if len(got.Ladder.Rungs) != len(want.Ladder.Rungs) {
+		t.Fatalf("ladder has %d rungs in the file, %d in the defaults", len(got.Ladder.Rungs), len(want.Ladder.Rungs))
+	}
+	for i := range want.Ladder.Rungs {
+		if got.Ladder.Rungs[i] != want.Ladder.Rungs[i] {
+			t.Errorf("ladder rung %d: file %+v, default %+v", i, got.Ladder.Rungs[i], want.Ladder.Rungs[i])
+		}
+	}
+	if len(got.Grid.Fractions) != len(want.Grid.Fractions) {
+		t.Errorf("grid.fractions: file has %d, defaults have %d", len(got.Grid.Fractions), len(want.Grid.Fractions))
 	}
 }

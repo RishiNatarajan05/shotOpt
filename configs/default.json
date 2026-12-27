@@ -43,6 +43,45 @@
     "crfs": [20, 26, 32, 38, 44, 50]
   },
 
+  "ladder": {
+    // The fixed-ladder BD-rate baseline: rungs decided in advance and applied
+    // to any content, the way a conventional streaming ladder is. Each rung
+    // is one point on that baseline's rate-quality curve.
+    //
+    // Which CRF sits on which rung is a judgment call, made with equal steps
+    // between adjacent rungs and without reference to any measurement. It is
+    // here so its effect on BD-rate can be measured rather than argued about.
+    // Every fraction must also appear in grid.fractions, or the rung was
+    // never encoded.
+    "rungs": [
+      { "fraction": 1.0, "crf": 26 },
+      { "fraction": 0.6666666666666666, "crf": 32 },
+      { "fraction": 0.5, "crf": 38 },
+      { "fraction": 0.3333333333333333, "crf": 44 }
+    ]
+  },
+
+  "optimize": {
+    // Headline operating point: the frame-weighted mean VMAF the Lagrangian
+    // search aims for.
+    "target_vmaf": 93.0,
+
+    // Quality targets reported alongside the headline, each with how close
+    // the search actually got. The BD-rate curve is NOT built from these: it
+    // comes from every multiplier at which the selection changes, so it does
+    // not depend on where these targets happen to fall. See D34.
+    "sweep_vmaf": [75, 80, 85, 90, 93, 95],
+
+    // Each step halves the bracket on the Lagrange multiplier, so this is a
+    // precision setting and not a termination risk.
+    "bisect_iterations": 80,
+
+    // How close to a target counts as meeting it. A target between two hull
+    // vertices is unreachable at any multiplier, so the optimizer reports
+    // what it achieved rather than pretending to have hit the target.
+    "tolerance": 0.01
+  },
+
   "shots": {
     // Shot length bounds. A shot shorter than min_frames is merged into a
     // neighbour; one longer than max_frames is split into equal parts.

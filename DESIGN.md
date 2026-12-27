@@ -522,6 +522,208 @@ For the same reason the optimizer's rate measure is bits per frame rather than
 kbps. Shots differ in length, quality is weighted by frame count in Phase 3, and
 bits per frame keeps rate and quality on the same footing.
 
+### D29. The fixed-ladder baseline is a declared list of rungs
+
+A BD-rate number is only as meaningful as what it is measured against, so both
+baselines are defined explicitly rather than left implicit in the code.
+
+The fixed ladder is a list of (resolution fraction, CRF) rungs in the config,
+applied to any content: 1.0 at CRF 26, 2/3 at 32, 1/2 at 38, 1/3 at 44. Each
+rung is one point on its curve, which is what a ladder is -- a client picks a
+rung and gets that quality at that rate.
+
+Two other definitions were considered. Encoding only at native resolution and
+sweeping CRF is content-independent too, but it has no resolution adaptation at
+all, so it would flatter this project's result. Taking all 24 whole-video
+points unhulled makes the fixed ladder and the per-title baseline differ only
+by the hulling step, which is a weak notion of "fixed".
+
+The CRF assigned to each rung is a judgment call. It was made before looking at
+any measurement, with equal CRF steps between adjacent rungs, and it lives in
+the config so its effect can be measured rather than argued about. BD-rate
+against this baseline is sensitive to that choice, which is why the per-title
+comparison in D30 carries more weight and why both are always reported
+together.
+
+### D30. Per-title is the baseline that matters
+
+Per-title is the upper convex hull of every whole-video point: still one
+setting for the entire video, but the best such setting for this content at
+each rate. No single fixed setting can beat it.
+
+The gap between it and the per-shot curve is therefore attributable to per-shot
+adaptation alone. Beating the fixed ladder partly just means having measured
+the content; beating per-title means the per-shot freedom itself paid for
+something, which is the claim this project actually makes.
+
+Picking one setting for the whole video is a selection the per-shot method is
+free to make, so the per-shot curve can never sit below the per-title curve.
+That is a checkable invariant, not a hope, and TestPerShotCurveDominatesPerTitle
+checks it against the real measured grid.
+
+### D31. One multiplier, because the objective separates
+
+The optimizer maximises
+
+	sum_i [ frames_i * vmaf_i  -  lambda * bits_i ]
+
+Each shot's term depends only on that shot's own choice, so maximising the sum
+is the same as maximising each term independently. One number coordinates all
+28 shots with no joint search. That separability is the entire reason the
+method scales; without it the search space is 24^28.
+
+Quality is weighted by frame count, so a nine-second shot counts nine times as
+much as a one-second shot. The resulting frame-weighted mean is **exact, not an
+approximation**: libvmaf's mean is the arithmetic mean over frames, so the
+frame-weighted mean of per-shot means equals the mean over every frame of the
+video.
+
+Bisection on lambda is valid only because both aggregate quantities are
+monotone in it: raising lambda moves every shot toward cheaper, worse options,
+so total bits and mean VMAF can only fall. That is a property of the candidate
+sets rather than an assumption, so it is tested on random sets and on the real
+grid at 2001 multipliers.
+
+### D32. Ties at a hull slope are broken deterministically
+
+When lambda exactly equals the slope between two adjacent hull vertices, both
+are worth the same and the choice is arbitrary. This is not a rare edge case:
+bisection converges precisely onto those slopes.
+
+The rule is fewer bits first, then the taller encode. Without a fixed rule the
+same target would produce different output from run to run, and a cached
+result could not be compared against a fresh one.
+
+### D33. The duality gap, measured rather than excused
+
+A Lagrangian search can only ever return a hull vertex. An interior point lies
+below the line joining two hull points, so it loses to one of them at every
+multiplier. The reachable set of total-bit values is therefore discrete, and a
+target that falls between two of them is not reachable at all.
+
+Three measurements bound what that costs.
+
+On random three-shot cases with four points each, 95 of 200 showed a gap, the
+worst 4.57 VMAF. That sounds alarming, and it is the honest number for a
+problem that small.
+
+The gap shrinks as shots are added, because each shot multiplies the
+combinations and the reachable set gets dense:
+
+| shots | mean gap | worst gap |
+|---|---|---|
+| 2 | 0.5307 | 6.2373 |
+| 4 | 0.4952 | 4.2276 |
+| 6 | 0.3218 | 2.7512 |
+| 8 | 0.2955 | 2.4921 |
+
+That trend, not an assertion about small cases, is the argument for using the
+method on 28 shots. On four shots taken from the real grid with their real 24
+measured points each, exhaustive search beat the Lagrangian solution by at most
+**0.3179 VMAF** across nine budgets.
+
+On all 28 real shots, sweeping 105 quality targets, the solution overshoots its
+target by at most **0.95 VMAF** and costs at most **6.92%** more than the
+curve's interpolated value at that quality. Brute force cannot be run at this
+size -- 24^28 combinations -- which is exactly why the gap had to be
+characterised on cases where it can.
+
+### D34. The per-shot curve comes from breakpoints, not a target sweep
+
+Between two adjacent hull vertices of one shot, the multiplier at which they
+are worth the same is the weighted slope between them. Collecting those across
+all shots gives every multiplier at which the overall selection can change;
+between consecutive breakpoints the selection is constant. Evaluating at and
+between them yields every operating point the method can reach -- 239 of them
+on this grid, spanning the full quality range.
+
+The first version of this swept six arbitrary quality targets instead, and
+BD-rate against per-title came out at **+1.97%**: the per-shot method appearing
+*worse* than a baseline it provably dominates. The curve was mixing the
+method's real performance with the duality gap at those particular targets, and
+six sparse points conditioned the cubic fit badly. With the exact curve the same
+comparison is -8.54%.
+
+The quality sweep is still reported, as operating points with their achieved
+values and gaps, because "aim for VMAF 93 and see what you get" is the question
+a user actually asks. It is just not what the curve is built from.
+
+### D35. HLS with a per-segment init segment and explicit discontinuities
+
+Consecutive shots can be at different resolutions -- that is the point of
+per-shot encoding, and it is what makes packaging awkward. Concatenating
+encodes of different sizes into one track either fails to mux or silently
+rescales.
+
+Each shot therefore becomes one fragmented-MP4 segment with its own
+initialisation segment, referenced by EXT-X-MAP, and a resolution change is
+marked EXT-X-DISCONTINUITY so the player reconfigures its decoder. This is
+valid only because Phase 2 encoded each shot as a closed GOP starting on a
+keyframe with no references across shot boundaries (D5), so every segment is
+independently decodable -- which is also what EXT-X-INDEPENDENT-SEGMENTS
+promises.
+
+Initialisation segments are deduplicated by content hash, so shots at the same
+resolution share one file and EXT-X-MAP changes only where the geometry
+actually does. On the headline selection that is 1 init segment for 28 shots;
+on a lower-quality selection that mixes three resolutions it is 3 init
+segments and 18 discontinuities.
+
+### D36. Packaging never re-encodes
+
+Segments are produced with a stream copy. The bitstream in the segment is
+byte-for-byte the one Phase 2 measured, so the VMAF score attached to a shot
+still describes what a viewer receives. Re-encoding at packaging time would
+quietly invalidate every number in the report, which is the kind of error that
+does not announce itself. An ffmpeg-tagged test extracts the AV1 elementary
+stream from the packaged segment and compares it byte for byte with the
+original encode.
+
+### D37. Segments are placed on a shared timeline after muxing
+
+ffmpeg rebases every output it writes to decode time zero, and does so once per
+invocation. Since each shot is muxed by its own invocation, every segment
+claims to begin where the previous one began. Neither -output_ts_offset nor
+-copyts changes what lands in the file's timing boxes; both were tried and the
+boxes still read zero.
+
+Measured consequence: a two-segment playlist of a 28-frame shot followed by a
+132-frame shot decoded to **132 frames**. The first segment was discarded
+because the second announced an earlier decode time. The full 28-shot stream
+decoded to 796 of 2880 frames.
+
+internal/pack/fmp4.go rewrites two fields per segment after muxing:
+baseMediaDecodeTime in the track fragment decode time box, and
+earliest_presentation_time in the segment index. Each segment's start is the
+previous segment's start plus the previous segment's own measured duration,
+read from its segment index, so the timeline has no gaps and no overlaps even
+when a duration is not a whole number of ticks. The two-segment case then
+decodes to 160, and the full stream to 2880.
+
+This is what a CMAF packager does. It is done here rather than delegated
+because ffmpeg has no option that does it across separate invocations, and the
+alternative -- marking every segment a discontinuity and hoping players cope --
+would have made the stream unverifiable with the tools available.
+
+### D38. BD-rate is integrated over the overlapping quality range only
+
+Outside the overlap one of the curves has no measurements, and integrating
+there would be extrapolation presented as measurement. The overlap is printed
+with every result so a narrow one is visible rather than buried.
+
+Two interpolations are reported. The cubic polynomial fit is the classic
+Bjontegaard formulation and is the headline number; piecewise-linear
+interpolation in log-rate is reported beside it, because a cubic through four
+points can overshoot between them. Where the two disagree materially the curves
+are too sparse for the headline figure to carry weight, and showing both says
+so instead of hiding it behind one number.
+
+Quality is rescaled to [-1, 1] across the integration range before the cubic is
+fitted. VMAF values near 100 raised to the sixth power in the normal equations
+lose most of their precision otherwise; a test checks that a curve with every
+rate halved still comes out at exactly -50% even when its VMAF values sit
+between 95 and 99.5.
+
 ## 5. Phase 0 measurements
 
 All figures below come from commands in this repo, on the machine described.
@@ -714,19 +916,111 @@ hull. A CRF-only search on one resolution would have missed those.
 `work/artifacts/plots/rq_overview.png` shows all 28 hulls on one pair of axes;
 the per-shot plots show each rung separately with its CRF labels.
 
-## 8. Phase status
+## 8. Phase 3 measurements
+
+Same machine, tools and source as section 7. Everything below comes from the
+672 measured grid points; Phase 3 encodes nothing new.
+
+Reproduce with `make results` (optimize, package, BD-rate table, plots).
+
+### Hulls
+
+```
+hulls     : 672 measured points reduce to 266 hull vertices (60% dominated or interior)
+```
+
+60% of the measured grid can never be selected at any multiplier. Those points
+were still worth measuring -- which ones are dominated is not knowable in
+advance -- but it bounds how much a cleverer search could save in Phase 6.
+
+### The headline operating point
+
+```
+target    : vmaf 93.00
+achieved  : vmaf 93.073, 1271.4 kbps, lambda 0.000117986 (60 bisection steps)
+gap       : 0.0729 in the target's units
+```
+
+At VMAF 93 every shot chooses native 1920x800 and only CRF varies: 1 shot at
+CRF 26, 5 at 32, 13 at 38, 8 at 44, 1 at 50. Resolution adaptation appears at
+lower targets, where the bit budget makes downscaling worthwhile:
+
+| target VMAF | 1920x800 | 1276x532 | 960x400 |
+|---|---|---|---|
+| 80 | 6 | 15 | 7 |
+| 85 | 21 | 6 | 1 |
+| 90 | 27 | 1 | 0 |
+| 93 | 28 | 0 | 0 |
+
+### BD-rate
+
+```
+  baseline            cubic   piecewise     overlap (VMAF)
+  fixed-ladder      -22.93%     -24.61%    63.52 to 97.16
+  per-title          -8.54%      -5.07%    57.34 to 98.04
+```
+
+Per-shot needs about 23% fewer bits than the fixed ladder for the same VMAF,
+and about 5-9% fewer than per-title. The second number is the honest one: most
+of the 23% is simply the benefit of looking at the content at all, which
+per-title also gets.
+
+The two interpolations differ by 3.5 points against per-title because that
+curve has only 9 points. Both are negative and the direction is not in doubt;
+the magnitude is good to a few points, not to a decimal.
+
+At the extremes the three curves meet, because at the cheapest and dearest
+settings there is no freedom left to exploit -- visible in
+`work/artifacts/plots/bdrate_curves.png`.
+
+### Packaging
+
+```
+segments  : 28, 119.98 s, 18.18 MiB
+init segs : 1 distinct
+disconts  : 0 resolution changes
+verify    : 2880 frames, matching the source exactly
+```
+
+At a lower target the resolution-switching path is exercised properly:
+
+```
+make optimize TARGET_VMAF=80 && make package
+segments  : 28, 119.98 s, 6.12 MiB
+sizes     : 1276x532 x15, 1920x800 x6, 960x400 x7
+init segs : 3 distinct (one per resolution, shared between shots)
+disconts  : 18 resolution changes marked with EXT-X-DISCONTINUITY
+verify    : 2880 frames, matching the source exactly
+```
+
+Both streams decode end to end to exactly the source's frame count, across 18
+mid-stream resolution changes in the second case.
+
+**What "verified" means here**: a full decode of the playlist by ffmpeg. That
+proves a decoder walks every segment, crosses every resolution change, and
+recovers every frame. It does **not** prove a browser plays it. Browser
+playback has not been checked.
+
+The packaged duration is 119.98 s against a true 120.00 s, a drift of 0.017%.
+The cause is traceable: Phase 2 writes encodes into Matroska, whose default
+timebase is 1 ms, so 24 fps frame durations quantise to 41 and 42 ms. The
+timeline built from those durations is self-consistent and gap-free, but it is
+0.02 s short. Fixing it means writing the encodes with a finer timebase, which
+would invalidate the whole Phase 2 cache; it is recorded here rather than done.
+
+## 9. Phase status
 
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | environment, repo, CI, source fetch, sample encode+score | complete |
 | 1 | shot detection with a frame-exact manifest | complete |
 | 2 | encode grid, VMAF scoring, content-addressed cache | complete |
-| 3 | convex hull, Lagrangian optimiser, HLS packaging, BD-rate | not started |
+| 3 | convex hull, Lagrangian optimiser, HLS packaging, BD-rate | complete |
 | 4 | Postgres job DAG, leases, fencing, retries | not started |
 | 5 | chaos testing and invariant checks | not started |
 | 6 | benchmarks across content types, README | not started |
 
-## 9. Known limitations (carried forward, not hidden)
+## 10. Known limitations (carried forward, not hidden)
 
 - VMAF is one metric and a model; it does not capture banding or temporal
   artifacts well. Results are stated as VMAF results, not as "quality" results.
@@ -751,3 +1045,16 @@ the per-shot plots show each rung separately with its CRF labels.
   shot are always measured. A smarter search is possible and is not attempted.
 - `-jobs` above 2 does not help on this machine (section 7), so the Phase 2
   numbers come from a lightly parallel run. Phase 4 measures scaling properly.
+- Browser playback of the HLS stream is not verified. The automated check is a
+  full decode by ffmpeg, which is a weaker claim than "it plays in Safari".
+- The packaged stream is 0.017% short in duration, inherited from Matroska's
+  1 ms timebase in the Phase 2 encodes (section 8).
+- The stream has one variant. This project optimises a single rendition per
+  shot; it does not build an ABR ladder of renditions, so there is no bitrate
+  switching for a player to do.
+- BD-rate against the fixed ladder depends on which CRF was assigned to which
+  rung (D29). That choice was made blind, but a different blind choice would
+  give a different number.
+- Only one source is measured so far. Every Phase 3 figure is for one
+  two-minute animated clip; Phase 6 adds live action and high motion, and the
+  numbers may not survive the change of content.

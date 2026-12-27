@@ -26,6 +26,9 @@ PLOTS        ?= $(ARTIFACTS)/plots
 # about six cores busy. See DESIGN.md section 6.
 GRID_JOBS    ?= 2
 PY_PLOT      := $(if $(wildcard .venv/bin/python),./.venv/bin/python,python3)
+SELECTION    ?= $(ARTIFACTS)/selection.json
+HLS          ?= $(ARTIFACTS)/hls
+TARGET_VMAF  ?=
 
 .DEFAULT_GOAL := help
 
@@ -122,6 +125,35 @@ plots:
 	@test -s "$(GRID_INDEX)" || { echo "missing $(GRID_INDEX); run 'make grid' first"; exit 1; }
 	$(PY_PLOT) python/plot_rq.py --index "$(GRID_INDEX)" --out "$(PLOTS)"
 
+## optimize: PHASE 3 - choose one encode per shot and build the baseline curves
+optimize: build
+	@test -s "$(GRID_INDEX)" || { echo "missing $(GRID_INDEX); run 'make grid' first"; exit 1; }
+	./$(BIN) optimize -config $(CONFIG) -index "$(GRID_INDEX)" -out "$(SELECTION)" 		$(if $(TARGET_VMAF),-target-vmaf $(TARGET_VMAF))
+
+## optimize-list: same, listing the encode chosen for every shot
+optimize-list: build
+	./$(BIN) optimize -config $(CONFIG) -index "$(GRID_INDEX)" -out "$(SELECTION)" -list 		$(if $(TARGET_VMAF),-target-vmaf $(TARGET_VMAF))
+
+## package: PHASE 3 ACCEPTANCE - write the chosen shots as a playable HLS stream
+package: build
+	@test -s "$(SELECTION)" || { echo "missing $(SELECTION); run 'make optimize' first"; exit 1; }
+	./$(BIN) package -config $(CONFIG) -selection "$(SELECTION)" -out "$(HLS)"
+
+## bdrate: PHASE 3 ACCEPTANCE - BD-rate table against both baselines, plus the plot
+bdrate:
+	@test -s "$(SELECTION)" || { echo "missing $(SELECTION); run 'make optimize' first"; exit 1; }
+	$(PY_PLOT) python/bdrate.py --selection "$(SELECTION)" --out "$(PLOTS)"
+
+## results: PHASE 3 ACCEPTANCE - one command for the selection, stream, table and plots
+results: optimize package bdrate plots
+	@echo
+	@echo "BD-rate table above; plots in $(PLOTS); stream in $(HLS)"
+
+## serve: serve the artifacts over HTTP so the HLS stream can be opened in a browser
+serve:
+	@echo "open http://localhost:8000/hls/master.m3u8"
+	@cd "$(ARTIFACTS)" && python3 -m http.server 8000
+
 ## sample: PHASE 0 ACCEPTANCE - encode 5 s with SVT-AV1 and print its VMAF
 sample: build
 	@test -s "$(CLIP)" || { echo "missing $(CLIP); run 'make source' first"; exit 1; }
@@ -164,5 +196,6 @@ distclean: clean
 
 .PHONY: help build test test-go test-python test-ffmpeg test-race lint fmt doctor source \
 	grid grid-dry grid-status grid-list plots \
+	optimize optimize-list package bdrate results serve \
 	detect shots shots-list contact-sheet contact-sheet-review \
 	sample sample-json db-up db-down db-reset venv clean distclean

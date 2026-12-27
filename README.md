@@ -5,10 +5,18 @@ every shot across a grid of resolutions and CRFs, scores each encode with VMAF,
 and then chooses one encode per shot so that total bitrate is minimised at a
 target quality. Encode and score work runs on a fault-tolerant worker pool.
 
-**Status: Phases 0-2 of 6 complete.** No BD-rate or worker-scaling results exist
-yet. Measurements so far are in DESIGN.md
-([Phase 0](DESIGN.md#5-phase-0-measurements), [Phase 1](DESIGN.md#6-phase-1-measurements),
-[Phase 2](DESIGN.md#7-phase-2-measurements)).
+**Status: Phases 0-3 of 6 complete.** No worker-scaling or fault-tolerance
+results exist yet, and only one source has been measured. Measurements so far
+are in DESIGN.md ([Phase 0](DESIGN.md#5-phase-0-measurements),
+[Phase 1](DESIGN.md#6-phase-1-measurements),
+[Phase 2](DESIGN.md#7-phase-2-measurements),
+[Phase 3](DESIGN.md#8-phase-3-measurements)).
+
+Current result, on one 2-minute animated clip (Tears of Steel, 1920x800):
+per-shot selection needs **22.9% fewer bits than a fixed ladder** and **8.5%
+fewer than a per-title hull** at equal VMAF, measured over the overlapping
+quality range. The second figure is the meaningful one -- most of the first is
+just the benefit of measuring the content, which per-title also gets.
 Every number this repo reports comes with the command that produced it; nothing
 is estimated.
 
@@ -39,7 +47,8 @@ make shots           # validate the manifest and summarize it
 make contact-sheet   # render every cut side by side for visual review
 make grid            # encode and score every shot at every grid point
 make grid-status     # summarize the search: cost, and each shot's RQ span
-make venv && make plots   # rate-quality plot per shot
+make venv            # Python virtualenv, for the plots only
+make results         # choose per shot, package HLS, BD-rate table and plots
 make test lint       # Go + Python unit tests, gofmt and go vet
 ```
 
@@ -93,6 +102,47 @@ make source SOURCE_MODE=webm
 make sample SOURCE_MODE=webm
 ```
 
+### Choosing and packaging
+
+`make results` runs the whole of Phase 3 in one command: it picks one encode
+per shot, writes a playable HLS stream, and prints the BD-rate table with its
+plots.
+
+```bash
+make optimize                      # choose per shot at configs' target_vmaf
+make optimize TARGET_VMAF=80       # a lower target, which mixes resolutions
+make optimize-list                 # ...and show the encode chosen for each shot
+make package                       # write work/artifacts/hls/master.m3u8
+make bdrate                        # BD-rate against both baselines
+make serve                         # http://localhost:8000/hls/master.m3u8
+```
+
+The optimizer finds one Lagrange multiplier across all shots by bisection, so
+a shot only gets more bits where they buy more quality per bit than anywhere
+else in the video. Quality is weighted by frame count.
+
+Three curves are compared, all built from the same 672 measured encodes:
+
+| curve | what it is |
+|---|---|
+| fixed-ladder | rungs declared in advance, applied to any content |
+| per-title | the best single setting for this whole video at each rate |
+| per-shot | one multiplier across all shots; each shot picks its own setting |
+
+### Resolution changes inside one stream
+
+Shots can be at different resolutions, so each becomes one fragmented-MP4
+segment with its own `EXT-X-MAP` initialisation segment, and every resolution
+change is marked `EXT-X-DISCONTINUITY`. This works because each shot was
+encoded as a closed GOP starting on a keyframe, with no references across shot
+boundaries, so every segment decodes independently.
+
+`make package` verifies the result by decoding the finished playlist end to
+end and checking it yields exactly the source's frame count -- 2880, across 18
+mid-stream resolution changes at `TARGET_VMAF=80`. That is a full decode by
+ffmpeg, **not** a check that a browser plays it; browser playback is
+unverified.
+
 ## Layout
 
 ```
@@ -102,10 +152,12 @@ internal/ffx/        every FFmpeg command line the project issues
 internal/shots/      shot manifest loading and the tiling invariant
 internal/cache/      content-addressed cache keys for encode and score jobs
 internal/grid/       the encode-and-score search: plan, run, store results
+internal/opt/        hulls, the Lagrangian optimizer, baselines, brute force
+internal/pack/       HLS packaging, including fMP4 timeline placement
 internal/toolver/    exact tool versions, used in cache keys
 scripts/             source fetch
 configs/             default run configuration
-python/              shot detection, contact sheets, rate-quality plots, tests
+python/              shot detection, contact sheets, plots, BD-rate, tests
 work/                downloaded sources and generated artifacts (gitignored)
 ```
 
@@ -116,8 +168,8 @@ work/                downloaded sources and generated artifacts (gitignored)
 | 0 | environment, repo, CI, source fetch, sample encode + score | done |
 | 1 | shot detection with a frame-exact manifest | done |
 | 2 | encode grid, VMAF scoring, content-addressed cache | done |
-| 3 | convex hull + Lagrangian optimiser, HLS packaging, BD-rate | next |
-| 4 | Postgres job DAG, leases, fencing tokens, retries | |
+| 3 | convex hull + Lagrangian optimiser, HLS packaging, BD-rate | done |
+| 4 | Postgres job DAG, leases, fencing tokens, retries | next |
 | 5 | chaos testing and invariant checks | |
 | 6 | benchmarks across content types, full results | |
 

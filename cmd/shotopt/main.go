@@ -28,6 +28,8 @@ import (
 	"github.com/RishiNatarajan05/shotopt/internal/config"
 	"github.com/RishiNatarajan05/shotopt/internal/ffx"
 	"github.com/RishiNatarajan05/shotopt/internal/grid"
+	"github.com/RishiNatarajan05/shotopt/internal/opt"
+	"github.com/RishiNatarajan05/shotopt/internal/pack"
 	"github.com/RishiNatarajan05/shotopt/internal/shots"
 	"github.com/RishiNatarajan05/shotopt/internal/toolver"
 )
@@ -61,6 +63,10 @@ func main() {
 		err = cmdGrid(ctx, os.Args[2:])
 	case "grid-status":
 		err = cmdGridStatus(os.Args[2:])
+	case "optimize":
+		err = cmdOptimize(os.Args[2:])
+	case "package":
+		err = cmdPackage(ctx, os.Args[2:])
 	case "version":
 		fmt.Printf("shotopt %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -88,6 +94,8 @@ commands:
   shots     validate a shot manifest and summarize it
   grid      encode and score every shot at every grid point, with caching
   grid-status  summarize a completed grid search
+  optimize  choose one encode per shot and write the selection
+  package   write the chosen shots as a playable HLS stream
   sample    encode a short clip with SVT-AV1 and print its measured VMAF
   version   print version
 
@@ -132,6 +140,13 @@ func cmdConfig(argv []string) error {
 		cfg.Shots.Ratio, cfg.Shots.Floor, cfg.Shots.ScoreThreshold)
 	fmt.Printf("vmaf       : %s, %d threads, upscale %s\n",
 		cfg.VMAF.ModelPath, cfg.VMAF.Threads, cfg.VMAF.UpscaleFlags)
+	rungs := make([]string, 0, len(cfg.Ladder.Rungs))
+	for _, r := range cfg.Ladder.Rungs {
+		rungs = append(rungs, fmt.Sprintf("%.4gx@crf%d", r.Fraction, r.CRF))
+	}
+	fmt.Printf("ladder     : %s (fixed baseline, content-independent)\n", strings.Join(rungs, " "))
+	fmt.Printf("optimize   : target vmaf %.2f, sweep %v, %d bisection steps, tolerance %g\n",
+		cfg.Opt.TargetVMAF, cfg.Opt.SweepVMAF, cfg.Opt.BisectIterations, cfg.Opt.Tolerance)
 	fmt.Printf("workers    : %d, lease %ds, max retries %d\n",
 		cfg.Workers.Count, cfg.Workers.LeaseSeconds, cfg.Workers.MaxRetries)
 	fmt.Printf("encode key : %s\n", cfg.EncodeKey())
@@ -885,5 +900,269 @@ func cmdGridStatus(argv []string) error {
 				r.BitrateKbps, r.Bytes, r.VMAFMean, r.EncodeSeconds)
 		}
 	}
+	return nil
+}
+
+// ---------------------------------------------------------------- optimize
+
+// cmdOptimize chooses one encode per shot and writes the selection, together
+// with the baseline curves the BD-rate report is computed from.
+func cmdOptimize(argv []string) error {
+	fs := flag.NewFlagSet("optimize", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config JSON")
+	indexPath := fs.String("index", "", "grid index (default <paths.artifacts>/grid.json)")
+	outPath := fs.String("out", "", "selection output (default <paths.artifacts>/selection.json)")
+	targetVMAF := fs.Float64("target-vmaf", 0, "target frame-weighted mean VMAF (default optimize.target_vmaf)")
+	targetKbps := fs.Float64("target-kbps", 0, "target average bitrate in kbps; overrides -target-vmaf")
+	list := fs.Bool("list", false, "print the chosen encode for every shot")
+	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	idxPath := *indexPath
+	if idxPath == "" {
+		idxPath = filepath.Join(cfg.Paths.Artifacts, "grid.json")
+	}
+	idx, err := grid.LoadIndex(idxPath)
+	if err != nil {
+		return err
+	}
+	shots, err := opt.FromRecords(idx.Records, idx.GridPoints)
+	if err != nil {
+		return err
+	}
+	fps := float64(idx.FPSNum) / float64(idx.FPSDen)
+
+	kind, target := opt.TargetVMAF, cfg.Opt.TargetVMAF
+	if *targetVMAF > 0 {
+		target = *targetVMAF
+	}
+	if *targetKbps > 0 {
+		kind, target = opt.TargetBitrate, *targetKbps
+	}
+
+	res, err := opt.Solve(shots, kind, target, fps, cfg.Opt.BisectIterations, cfg.Opt.Tolerance)
+	if err != nil {
+		return err
+	}
+
+	ladder, err := opt.FixedLadder(shots, cfg, idx.SourceWidth, idx.SourceHeight, fps)
+	if err != nil {
+		return err
+	}
+	perTitle, err := opt.PerTitle(shots, cfg, idx.SourceWidth, idx.SourceHeight, fps)
+	if err != nil {
+		return err
+	}
+	perShot, err := opt.PerShotAchievable(shots, fps)
+	if err != nil {
+		return err
+	}
+	// The quality sweep is kept as reported operating points, not as the
+	// curve: each entry says how close the search got to a requested target,
+	// which is the duality gap in the units a user asked in.
+	_, sweep, err := opt.PerShot(shots, cfg, fps)
+	if err != nil {
+		return err
+	}
+
+	var rungs []string
+	for _, r := range cfg.Ladder.Rungs {
+		rungs = append(rungs, fmt.Sprintf("%.4f of source at crf %d", r.Fraction, r.CRF))
+	}
+
+	sel := opt.Selection{
+		Schema:       opt.SelectionSchema,
+		GridIndex:    idxPath,
+		SourcePath:   idx.SourcePath,
+		SourceSHA256: idx.SourceSHA256,
+		SourceWidth:  idx.SourceWidth,
+		SourceHeight: idx.SourceHeight,
+		FPSNum:       idx.FPSNum,
+		FPSDen:       idx.FPSDen,
+		Frames:       res.Solution.TotalFrames,
+		Target:       kind,
+		TargetAt:     target,
+		Result:       res,
+		Curves:       []opt.Curve{ladder, perTitle, perShot},
+		Ladder:       rungs,
+		Sweep:        sweep,
+		EncodeKey:    idx.EncodeKey,
+		Tools:        idx.ToolVersions,
+	}
+	out := *outPath
+	if out == "" {
+		out = filepath.Join(cfg.Paths.Artifacts, "selection.json")
+	}
+	if err := opt.Write(out, sel); err != nil {
+		return err
+	}
+
+	fmt.Printf("grid      : %s (%d shots x %d points)\n", idxPath, idx.Shots, idx.GridPoints)
+	var hullPts, allPts int
+	for _, sh := range shots {
+		hullPts += len(sh.Hull)
+		allPts += len(sh.All)
+	}
+	fmt.Printf("hulls     : %d measured points reduce to %d hull vertices (%.0f%% dominated or interior)\n",
+		allPts, hullPts, 100*float64(allPts-hullPts)/float64(allPts))
+	fmt.Printf("target    : %s %.2f\n", kind, target)
+	if res.Feasible {
+		fmt.Printf("achieved  : vmaf %.3f, %.1f kbps, lambda %.6g (%d bisection steps)\n",
+			res.Solution.MeanVMAF, res.Solution.BitrateKbps, res.Solution.Lambda, res.Iterations)
+		fmt.Printf("gap       : %.4f in the target's units; no multiplier reaches a point between hull vertices\n", res.Gap)
+	} else {
+		fmt.Printf("achieved  : %.3f - TARGET NOT REACHABLE on this grid, short by %.3f\n", res.Achieved, res.Gap)
+	}
+
+	fmt.Println()
+	fmt.Println("resolutions chosen at this operating point:")
+	byRes := map[string]int{}
+	byCRF := map[int]int{}
+	for _, p := range res.Solution.Picks {
+		byRes[fmt.Sprintf("%dx%d", p.Width, p.Height)]++
+		byCRF[p.CRF]++
+	}
+	for _, k := range sortedKeys(byRes) {
+		fmt.Printf("  %-12s %d shots\n", k, byRes[k])
+	}
+	fmt.Println("crfs chosen:")
+	for _, k := range sortedIntKeys(byCRF) {
+		fmt.Printf("  crf %-8d %d shots\n", k, byCRF[k])
+	}
+
+	fmt.Println()
+	fmt.Printf("  %-14s %-7s %s\n", "curve", "points", "rate range (kbps) / vmaf range")
+	for _, c := range sel.Curves {
+		if len(c.Points) == 0 {
+			fmt.Printf("  %-14s %-7d (empty)\n", c.Method, 0)
+			continue
+		}
+		fmt.Printf("  %-14s %-7d %.0f-%.0f / %.2f-%.2f\n", c.Method, len(c.Points),
+			c.Points[0].BitrateKbps, c.Points[len(c.Points)-1].BitrateKbps,
+			c.Points[0].MeanVMAF, c.Points[len(c.Points)-1].MeanVMAF)
+	}
+	for _, base := range sel.Curves[:2] {
+		lo, hi, ok := opt.QualityOverlap(base, perShot)
+		if !ok {
+			fmt.Printf("  overlap with %s: none; BD-rate cannot be computed\n", base.Method)
+			continue
+		}
+		fmt.Printf("  overlap per-shot vs %-14s vmaf %.2f to %.2f\n", base.Method, lo, hi)
+	}
+
+	if *list {
+		fmt.Println()
+		fmt.Printf("  %-5s %-7s %-11s %-5s %-9s %s\n", "shot", "frames", "size", "crf", "kbps", "vmaf")
+		for _, p := range res.Solution.Picks {
+			kbps := 0.0
+			if fps > 0 && p.Frames > 0 {
+				kbps = p.Bits / (float64(p.Frames) / fps) / 1000
+			}
+			fmt.Printf("  %-5d %-7d %-11s %-5d %-9.0f %.2f\n",
+				p.ShotIndex, p.Frames, fmt.Sprintf("%dx%d", p.Width, p.Height), p.CRF, kbps, p.Quality)
+		}
+	}
+
+	fmt.Println()
+	fmt.Printf("selection : %s\n", out)
+	return nil
+}
+
+func sortedKeys(m map[string]int) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedIntKeys(m map[int]int) []int {
+	out := make([]int, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// ---------------------------------------------------------------- package
+
+// cmdPackage writes the chosen shots as an HLS stream and verifies it decodes.
+func cmdPackage(ctx context.Context, argv []string) error {
+	fs := flag.NewFlagSet("package", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config JSON")
+	selPath := fs.String("selection", "", "selection JSON (default <paths.artifacts>/selection.json)")
+	outDir := fs.String("out", "", "output directory (default <paths.artifacts>/hls)")
+	skipVerify := fs.Bool("skip-verify", false, "do not decode the finished stream back")
+	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	sp := *selPath
+	if sp == "" {
+		sp = filepath.Join(cfg.Paths.Artifacts, "selection.json")
+	}
+	sel, err := opt.Load(sp)
+	if err != nil {
+		return err
+	}
+	out := *outDir
+	if out == "" {
+		out = filepath.Join(cfg.Paths.Artifacts, "hls")
+	}
+
+	runner := ffx.Runner{FFmpeg: cfg.Tools.FFmpeg, FFprobe: cfg.Tools.FFprobe}
+	pk := &pack.Packager{FFX: runner, Log: os.Stdout}
+
+	fmt.Printf("selection : %s\n", sp)
+	fmt.Printf("target    : %s %.2f, achieved vmaf %.3f at %.1f kbps\n",
+		sel.Target, sel.TargetAt, sel.Result.Solution.MeanVMAF, sel.Result.Solution.BitrateKbps)
+	fmt.Printf("packaging : %d shots\n", len(sel.Result.Solution.Picks))
+
+	rep, err := pk.Package(ctx, sel, out)
+	if err != nil {
+		return err
+	}
+
+	fmt.Println()
+	fmt.Printf("stream    : %s\n", filepath.Join(out, rep.Master))
+	fmt.Printf("segments  : %d, %.2f s, %.2f MiB\n",
+		len(rep.Segments), rep.DurationSec, float64(rep.TotalBytes)/(1<<20))
+	fmt.Printf("sizes     : %s\n", strings.Join(rep.Resolutions(), ", "))
+	fmt.Printf("init segs : %d distinct (one per resolution, shared between shots)\n", rep.InitSegments)
+	fmt.Printf("disconts  : %d resolution changes marked with EXT-X-DISCONTINUITY\n", rep.Discontinuities)
+	fmt.Printf("codecs    : %s, advertised bandwidth %d bps\n", rep.Codecs, rep.BandwidthBps)
+
+	if *skipVerify {
+		return nil
+	}
+
+	// Decoding the finished playlist end to end is the check that matters:
+	// it proves a decoder walks every segment, crosses every resolution
+	// change, and gets back exactly the number of frames the source had.
+	// It does not prove a browser plays it, which is stated rather than
+	// glossed over.
+	master := filepath.Join(out, rep.Master)
+	info, err := runner.Probe(ctx, master, true)
+	if err != nil {
+		return fmt.Errorf("the packaged stream does not decode: %w", err)
+	}
+	fmt.Println()
+	fmt.Printf("verify    : decoded %s end to end\n", master)
+	if info.NumFrames != sel.Frames {
+		return fmt.Errorf("the stream decodes to %d frames, the source has %d", info.NumFrames, sel.Frames)
+	}
+	fmt.Printf("            %d frames, matching the source exactly\n", info.NumFrames)
+	fmt.Printf("            decoder reports %dx%d (the largest segment)\n", info.Width, info.Height)
+	fmt.Printf("note      : automated playback verification is a full decode only.\n")
+	fmt.Printf("            Browser playback is not checked here; open %s in Safari to confirm.\n", master)
 	return nil
 }

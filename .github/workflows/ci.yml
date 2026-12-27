@@ -58,7 +58,8 @@ jobs:
       - name: compile check the scripts
         run: |
           python3 -m py_compile \
-            python/detect_shots.py python/contact_sheet.py python/plot_rq.py
+            python/detect_shots.py python/contact_sheet.py python/plot_rq.py \
+            python/bdrate.py
 
   shell:
     name: shell script syntax
