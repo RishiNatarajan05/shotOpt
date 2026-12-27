@@ -13,11 +13,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/RishiNatarajan05/shotopt/internal/config"
 	"github.com/RishiNatarajan05/shotopt/internal/ffx"
+	"github.com/RishiNatarajan05/shotopt/internal/grid"
 	"github.com/RishiNatarajan05/shotopt/internal/shots"
 	"github.com/RishiNatarajan05/shotopt/internal/toolver"
 )
@@ -54,6 +57,10 @@ func main() {
 		err = cmdDetect(ctx, os.Args[2:])
 	case "shots":
 		err = cmdShots(os.Args[2:])
+	case "grid":
+		err = cmdGrid(ctx, os.Args[2:])
+	case "grid-status":
+		err = cmdGridStatus(os.Args[2:])
 	case "version":
 		fmt.Printf("shotopt %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -79,6 +86,8 @@ commands:
   doctor    check machine and toolchain support (SVT-AV1, libvmaf, models)
   detect    find shot boundaries and write a frame-exact shot manifest
   shots     validate a shot manifest and summarize it
+  grid      encode and score every shot at every grid point, with caching
+  grid-status  summarize a completed grid search
   sample    encode a short clip with SVT-AV1 and print its measured VMAF
   version   print version
 
@@ -116,8 +125,8 @@ func cmdConfig(argv []string) error {
 	fmt.Printf("encoder    : %s preset %d, %s, %d threads per encode\n",
 		cfg.Encode.Encoder, cfg.Encode.Preset, cfg.Encode.PixFmt, cfg.Encode.Threads)
 	fmt.Printf("svt params : %s\n", cfg.Encode.GOPExtra)
-	fmt.Printf("grid       : heights %v x crfs %v = %d points per shot\n",
-		cfg.Grid.Heights, cfg.Grid.CRFs, cfg.GridSize())
+	fmt.Printf("grid       : fractions %v x crfs %v = %d points per shot\n",
+		cfg.Grid.Fractions, cfg.Grid.CRFs, cfg.GridSize())
 	fmt.Printf("shots      : %d-%d frames, window %d, ratio %.1f, floor %.1f, score>=%.1f\n",
 		cfg.Shots.MinFrames, cfg.Shots.MaxFrames, cfg.Shots.Window,
 		cfg.Shots.Ratio, cfg.Shots.Floor, cfg.Shots.ScoreThreshold)
@@ -168,7 +177,7 @@ func cmdDoctor(ctx context.Context, argv []string) error {
 		Config: map[string]string{
 			"encoder":     cfg.Encode.Encoder,
 			"preset":      fmt.Sprint(cfg.Encode.Preset),
-			"grid_points": fmt.Sprintf("%d (%d heights x %d CRFs)", cfg.GridSize(), len(cfg.Grid.Heights), len(cfg.Grid.CRFs)),
+			"grid_points": fmt.Sprintf("%d (%d fractions x %d CRFs)", cfg.GridSize(), len(cfg.Grid.Fractions), len(cfg.Grid.CRFs)),
 			"vmaf_model":  cfg.VMAF.ModelPath,
 			"encode_key":  cfg.EncodeKey(),
 		},
@@ -618,4 +627,263 @@ func boolDetail(ok bool, err error, okMsg, failMsg string) string {
 		return okMsg
 	}
 	return failMsg
+}
+
+// ---------------------------------------------------------------- grid
+
+// cmdGrid runs the Phase 2 search: every shot at every (resolution, CRF) point,
+// encoded and scored, with results cached by a hash of their inputs.
+func cmdGrid(ctx context.Context, argv []string) error {
+	fs := flag.NewFlagSet("grid", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config JSON")
+	manifestPath := fs.String("manifest", "", "shot manifest (default <paths.artifacts>/shots.json)")
+	jobs := fs.Int("jobs", 1, "grid points to work on at once; the per-encode thread count stays fixed")
+	force := fs.Bool("force", false, "redo work that is already cached")
+	dryRun := fs.Bool("dry-run", false, "enumerate the search and report what is cached, without running anything")
+	quiet := fs.Bool("quiet", false, "suppress the per-job log")
+	only := fs.String("shots", "", "comma-separated shot indices to run (default: all); a partial run does not write the grid index")
+	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	path := *manifestPath
+	if path == "" {
+		path = filepath.Join(cfg.Paths.Artifacts, "shots.json")
+	}
+	m, err := shots.Load(path)
+	if err != nil {
+		return err
+	}
+
+	runner := ffx.Runner{FFmpeg: cfg.Tools.FFmpeg, FFprobe: cfg.Tools.FFprobe}
+	versions, err := toolver.Detect(ctx, cfg.Tools.FFmpeg)
+	if err != nil {
+		return fmt.Errorf("detect tool versions: %w", err)
+	}
+
+	plan, err := grid.NewPlan(cfg, m, versions, cfg.Paths.Artifacts)
+	if err != nil {
+		return err
+	}
+	plan.ManifestPath = path
+	if *only != "" {
+		idxs, err := parseIntList(*only)
+		if err != nil {
+			return fmt.Errorf("-shots: %w", err)
+		}
+		if err := plan.Restrict(idxs); err != nil {
+			return err
+		}
+	}
+
+	store, err := grid.NewStore(plan.RecordDir)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("source   : %s\n", m.Source.Path)
+	fmt.Printf("           %dx%d, %d/%d fps, %d frames\n",
+		m.Source.Width, m.Source.Height, m.Source.FPSNum, m.Source.FPSDen, m.Source.Frames)
+	fmt.Printf("grid     : %d points per shot\n", len(plan.Points))
+	for _, h := range distinctRungs(plan.Points) {
+		fmt.Printf("           %s\n", h)
+	}
+	if plan.Partial {
+		fmt.Printf("search   : %d of %d shots x %d points = %d jobs (restricted run)\n",
+			len(plan.Mezzanines), len(m.Shots), len(plan.Points), len(plan.Jobs))
+	} else {
+		fmt.Printf("search   : %d shots x %d points = %d jobs, %d source frames to encode\n",
+			len(m.Shots), len(plan.Points), len(plan.Jobs), plan.TotalFrames())
+	}
+	fmt.Printf("tools    : %s\n", versions.Key())
+
+	if *dryRun {
+		return gridDryRun(plan, store)
+	}
+
+	var logw io.Writer = os.Stdout
+	if *quiet {
+		logw = nil
+	}
+	r := &grid.Runner{FFX: runner, Cfg: cfg, Store: store, Jobs: *jobs, Force: *force, Log: logw}
+
+	records, st, err := r.Run(ctx, plan)
+	if err != nil {
+		return err
+	}
+
+	fmt.Println()
+	fmt.Printf("extract  : %d shots extracted in %.1fs, %d reused, %.2f GiB of lossless mezzanines\n",
+		st.MezzExtracted, st.MezzSeconds, st.MezzReused, float64(st.MezzanineBytes)/(1<<30))
+	fmt.Printf("cache    : %d of %d jobs served from cache, %d re-scored from an existing encode\n",
+		st.CacheHits, st.Jobs, st.EncodeReused)
+	fmt.Printf("work     : %d encodes (%.1fs), %d scores (%.1fs)\n",
+		st.Encoded, st.EncodeSeconds, st.Scored, st.ScoreSeconds)
+	fmt.Printf("wall     : %.1fs with -jobs %d\n", st.WallSeconds, *jobs)
+	if plan.Partial {
+		fmt.Printf("index    : not written; %s still reflects only a full run\n", plan.IndexPath)
+		fmt.Printf("records  : %d, stored under %s\n", len(records), plan.RecordDir)
+	} else {
+		fmt.Printf("index    : %s (%d records)\n", plan.IndexPath, len(records))
+	}
+	return nil
+}
+
+// gridDryRun reports what the search would do without doing it. This is how the
+// cost of a run is estimated before committing hours to it, and how the
+// acceptance check that "a rerun hits the cache for every job" is verified
+// without re-running anything.
+func gridDryRun(plan *grid.Plan, store *grid.Store) error {
+	hits := 0
+	for _, j := range plan.Jobs {
+		_, ok, err := store.Get(j.ScoreKey)
+		if err != nil {
+			return err
+		}
+		if ok {
+			hits++
+		}
+	}
+	missing := 0
+	for _, mz := range plan.Mezzanines {
+		if _, err := os.Stat(mz.Path); err != nil {
+			missing++
+		}
+	}
+	fmt.Println()
+	fmt.Printf("cached   : %d of %d jobs (%.1f%%)\n", hits, len(plan.Jobs),
+		100*float64(hits)/float64(len(plan.Jobs)))
+	fmt.Printf("todo     : %d jobs, %d shot extractions\n", len(plan.Jobs)-hits, missing)
+	if hits == len(plan.Jobs) {
+		fmt.Println("status   : every job is cached; a rerun would do no encoding or scoring")
+	}
+	return nil
+}
+
+// parseIntList parses a comma-separated list of shot indices.
+func parseIntList(s string) ([]int, error) {
+	var out []int
+	for _, f := range strings.Split(s, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		n, err := strconv.Atoi(f)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not a shot index", f)
+		}
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no indices given")
+	}
+	return out, nil
+}
+
+// distinctRungs describes each resolution in the resolved grid once.
+func distinctRungs(points []config.GridPoint) []string {
+	var out []string
+	seen := map[int]bool{}
+	for _, p := range points {
+		if seen[p.Height] {
+			continue
+		}
+		seen[p.Height] = true
+		var crfs []string
+		for _, q := range points {
+			if q.Height == p.Height {
+				crfs = append(crfs, strconv.Itoa(q.CRF))
+			}
+		}
+		out = append(out, fmt.Sprintf("%dx%d (%.4f of source) at crf %s",
+			p.Width, p.Height, p.Fraction, strings.Join(crfs, ", ")))
+	}
+	return out
+}
+
+// cmdGridStatus summarizes a completed search: what was measured, what it cost,
+// and the rate-quality span of each shot.
+func cmdGridStatus(argv []string) error {
+	fs := flag.NewFlagSet("grid-status", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config JSON")
+	indexPath := fs.String("index", "", "grid index (default <paths.artifacts>/grid.json)")
+	list := fs.Bool("list", false, "print every measured point")
+	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	path := *indexPath
+	if path == "" {
+		path = filepath.Join(cfg.Paths.Artifacts, "grid.json")
+	}
+	idx, err := grid.LoadIndex(path)
+	if err != nil {
+		return err
+	}
+
+	var bytes int64
+	var encodeSec, scoreSec float64
+	byShot := map[int][]grid.Record{}
+	for _, r := range idx.Records {
+		if err := r.Validate(); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		bytes += r.Bytes
+		encodeSec += r.EncodeSeconds
+		scoreSec += r.ScoreSeconds
+		byShot[r.ShotIndex] = append(byShot[r.ShotIndex], r)
+	}
+
+	fmt.Printf("index    : %s (%s)\n", path, idx.Schema)
+	fmt.Printf("source   : %s, %dx%d, %d/%d fps\n", idx.SourcePath,
+		idx.SourceWidth, idx.SourceHeight, idx.FPSNum, idx.FPSDen)
+	fmt.Printf("search   : %d shots x %d points = %d records\n",
+		idx.Shots, idx.GridPoints, len(idx.Records))
+	if want := idx.Shots * idx.GridPoints; len(idx.Records) != want {
+		fmt.Printf("WARNING  : expected %d records; the grid has holes\n", want)
+	}
+	fmt.Printf("tools    : ffmpeg %s, svt-av1 %s, libvmaf %s\n",
+		idx.ToolVersions["ffmpeg"], idx.ToolVersions["svt_av1"], idx.ToolVersions["libvmaf"])
+	fmt.Printf("encodes  : %.2f GiB total\n", float64(bytes)/(1<<30))
+	fmt.Printf("cost     : %.0fs encoding + %.0fs scoring = %.2f core-hours of search\n",
+		encodeSec, scoreSec, (encodeSec+scoreSec)/3600)
+
+	shotIdx := make([]int, 0, len(byShot))
+	for i := range byShot {
+		shotIdx = append(shotIdx, i)
+	}
+	sort.Ints(shotIdx)
+
+	fmt.Println()
+	fmt.Printf("  %-5s %-7s %-9s %-9s %-7s %-7s\n",
+		"shot", "frames", "kbps lo", "kbps hi", "vmaf lo", "vmaf hi")
+	for _, i := range shotIdx {
+		recs := byShot[i]
+		loR, hiR := recs[0].BitrateKbps, recs[0].BitrateKbps
+		loV, hiV := recs[0].VMAFMean, recs[0].VMAFMean
+		for _, r := range recs {
+			loR, hiR = min(loR, r.BitrateKbps), max(hiR, r.BitrateKbps)
+			loV, hiV = min(loV, r.VMAFMean), max(hiV, r.VMAFMean)
+		}
+		fmt.Printf("  %-5d %-7d %-9.0f %-9.0f %-7.2f %-7.2f\n",
+			i, recs[0].Frames, loR, hiR, loV, hiV)
+	}
+
+	if *list {
+		fmt.Println()
+		fmt.Printf("  %-5s %-10s %-5s %-10s %-9s %-7s %-7s\n",
+			"shot", "size", "crf", "kbps", "bytes", "vmaf", "enc s")
+		for _, r := range idx.Records {
+			fmt.Printf("  %-5d %-10s %-5d %-10.0f %-9d %-7.2f %-7.1f\n",
+				r.ShotIndex, fmt.Sprintf("%dx%d", r.Width, r.Height), r.CRF,
+				r.BitrateKbps, r.Bytes, r.VMAFMean, r.EncodeSeconds)
+		}
+	}
+	return nil
 }

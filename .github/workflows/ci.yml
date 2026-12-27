@@ -50,12 +50,15 @@ jobs:
         with:
           python-version: '3.12'
       # The detector's logic is pure functions over an array of per-frame
-      # differences, so these run without FFmpeg and without any dependency
-      # beyond the standard library.
+      # differences, and the plotting script keeps its matplotlib import inside
+      # main(), so these run without FFmpeg, without matplotlib, and without any
+      # dependency beyond the standard library.
       - name: unittest
         run: python3 -m unittest discover -s python -p 'test_*.py' -v
       - name: compile check the scripts
-        run: python3 -m py_compile python/detect_shots.py python/contact_sheet.py
+        run: |
+          python3 -m py_compile \
+            python/detect_shots.py python/contact_sheet.py python/plot_rq.py
 
   shell:
     name: shell script syntax

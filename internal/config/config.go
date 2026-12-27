@@ -9,6 +9,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 )
@@ -52,10 +53,74 @@ type VMAF struct {
 }
 
 // Grid is the encode search space (Phase 2).
+//
+// Rungs are stored as fractions of the source height rather than absolute
+// heights. An absolute ladder silently upscales whenever a rung exceeds the
+// source (this project's test clip is 1920x800 scope, so a 1080 rung would
+// measure the scaler, not the encoder), and the same config could not be
+// reused across sources of different sizes in Phase 6.
 type Grid struct {
-	Heights []int `json:"heights"` // output heights; width derives from source AR
-	CRFs    []int `json:"crfs"`
+	Fractions []float64 `json:"fractions"` // of source height; 1.0 is native
+	CRFs      []int     `json:"crfs"`
 }
+
+// GridPoint is one resolved rung: a concrete output size for a concrete source.
+type GridPoint struct {
+	Fraction float64 `json:"fraction"`
+	Width    int     `json:"width"`
+	Height   int     `json:"height"`
+	CRF      int     `json:"crf"`
+}
+
+// Label is a short, stable, filesystem-safe name for a grid point.
+func (p GridPoint) Label() string {
+	return fmt.Sprintf("h%04d_crf%02d", p.Height, p.CRF)
+}
+
+// ResolveGrid turns the configured fractions into concrete output sizes for a
+// specific source, in a deterministic order (height descending, CRF ascending).
+//
+// Two fractions can resolve to the same even height on a small source; the
+// duplicate rung is dropped rather than encoded twice under two names.
+// Heights are computed here and passed to the scaler explicitly, so the output
+// resolution is a property of this repository and not of ffmpeg's rounding.
+func (c Config) ResolveGrid(srcW, srcH int) ([]GridPoint, error) {
+	if srcW <= 0 || srcH <= 0 {
+		return nil, fmt.Errorf("source dimensions %dx%d are not usable", srcW, srcH)
+	}
+	fracs := append([]float64(nil), c.Grid.Fractions...)
+	sort.Sort(sort.Reverse(sort.Float64Slice(fracs)))
+	crfs := append([]int(nil), c.Grid.CRFs...)
+	sort.Ints(crfs)
+
+	seen := map[int]bool{}
+	pts := make([]GridPoint, 0, len(fracs)*len(crfs))
+	for _, f := range fracs {
+		h := evenDown(int(math.Round(float64(srcH) * f)))
+		w := evenDown(int(math.Round(float64(srcW) * float64(h) / float64(srcH))))
+		if h < 2 || w < 2 {
+			return nil, fmt.Errorf("grid fraction %g resolves to %dx%d on a %dx%d source, which is too small", f, w, h, srcW, srcH)
+		}
+		if h > srcH || w > srcW {
+			return nil, fmt.Errorf("grid fraction %g resolves to %dx%d, above the %dx%d source: scoring would measure the upscaler", f, w, h, srcW, srcH)
+		}
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		for _, q := range crfs {
+			pts = append(pts, GridPoint{Fraction: f, Width: w, Height: h, CRF: q})
+		}
+	}
+	if len(pts) == 0 {
+		return nil, fmt.Errorf("grid resolved to no points")
+	}
+	return pts, nil
+}
+
+// evenDown rounds down to the nearest even number, which yuv420p requires of
+// both dimensions. Rounding down never pushes a rung above the source.
+func evenDown(v int) int { return v - v%2 }
 
 // Shots configures shot detection (Phase 1). These are passed straight through
 // to python/detect_shots.py, so the manifest's recorded params and this struct
@@ -118,8 +183,10 @@ func Default() Config {
 			UpscaleFlags: "flags=bicubic",
 		},
 		Grid: Grid{
-			Heights: []int{1080, 720, 540, 360},
-			CRFs:    []int{20, 26, 32, 38, 44, 50},
+			// 1, 2/3, 1/2 and 1/3 of the source height: the conventional
+			// 1080/720/540/360 ladder expressed so it holds on any source.
+			Fractions: []float64{1.0, 2.0 / 3.0, 0.5, 1.0 / 3.0},
+			CRFs:      []int{20, 26, 32, 38, 44, 50},
 		},
 		Shots: Shots{
 			MinFrames: 24, MaxFrames: 240,
@@ -173,15 +240,15 @@ func (c Config) Validate() error {
 	if c.Encode.Threads < 1 {
 		return fmt.Errorf("encode.threads must be >= 1 (fixed thread count keeps worker scaling fair)")
 	}
-	if len(c.Grid.Heights) == 0 {
-		return fmt.Errorf("grid.heights is empty")
+	if len(c.Grid.Fractions) == 0 {
+		return fmt.Errorf("grid.fractions is empty")
 	}
 	if len(c.Grid.CRFs) == 0 {
 		return fmt.Errorf("grid.crfs is empty")
 	}
-	for _, h := range c.Grid.Heights {
-		if h <= 0 || h%2 != 0 {
-			return fmt.Errorf("grid.heights: %d must be positive and even", h)
+	for _, f := range c.Grid.Fractions {
+		if f <= 0 || f > 1 {
+			return fmt.Errorf("grid.fractions: %g must be in (0, 1]; above 1 would upscale and measure the scaler", f)
 		}
 	}
 	for _, q := range c.Grid.CRFs {
@@ -222,8 +289,9 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// GridSize is the number of (height, CRF) points per shot.
-func (c Config) GridSize() int { return len(c.Grid.Heights) * len(c.Grid.CRFs) }
+// GridSize is the nominal number of points per shot, before duplicate rungs are
+// dropped for a particular source. Use len(ResolveGrid(...)) for the real count.
+func (c Config) GridSize() int { return len(c.Grid.Fractions) * len(c.Grid.CRFs) }
 
 // EncodeKey summarizes the settings that are held constant across the study.
 // It goes into cache keys alongside tool versions and the per-job parameters.
@@ -231,20 +299,4 @@ func (c Config) EncodeKey() string {
 	return fmt.Sprintf("encoder=%s;preset=%d;pix=%s;params=%s;vmaf_model=%s;upscale=%s",
 		c.Encode.Encoder, c.Encode.Preset, c.Encode.PixFmt, c.Encode.GOPExtra,
 		c.VMAF.ModelPath, c.VMAF.UpscaleFlags)
-}
-
-// SortedGrid returns grid points in a deterministic order (height desc, CRF asc)
-// so job identifiers and plots are stable between runs.
-func (c Config) SortedGrid() [][2]int {
-	hs := append([]int(nil), c.Grid.Heights...)
-	qs := append([]int(nil), c.Grid.CRFs...)
-	sort.Sort(sort.Reverse(sort.IntSlice(hs)))
-	sort.Ints(qs)
-	pts := make([][2]int, 0, len(hs)*len(qs))
-	for _, h := range hs {
-		for _, q := range qs {
-			pts = append(pts, [2]int{h, q})
-		}
-	}
-	return pts
 }

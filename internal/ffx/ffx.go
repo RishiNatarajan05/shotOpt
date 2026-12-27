@@ -155,7 +155,12 @@ type EncodeSpec struct {
 	StartFrame int
 	NumFrames  int
 
-	Height   int // target height; width is derived to preserve aspect, even-rounded
+	// Height is the target height. Width, when set, is used verbatim; leaving
+	// it zero lets the scaler derive it from the source aspect ratio. Callers
+	// that need a reproducible output size should set both, so the resolution
+	// is decided by this repository and not by ffmpeg's rounding rules.
+	Width    int
+	Height   int
 	CRF      int
 	Preset   int
 	Encoder  string
@@ -210,9 +215,11 @@ func (r Runner) Encode(ctx context.Context, spec EncodeSpec) (EncodeResult, erro
 		vf = append(vf, "setpts=N/FRAME_RATE/TB")
 	}
 	if spec.Height > 0 {
-		// -2 keeps the source aspect ratio and forces an even width, which
-		// yuv420p requires.
-		vf = append(vf, fmt.Sprintf("scale=-2:%d:flags=lanczos", spec.Height))
+		w := "-2" // -2 keeps the source aspect and forces an even width for yuv420p
+		if spec.Width > 0 {
+			w = strconv.Itoa(spec.Width)
+		}
+		vf = append(vf, fmt.Sprintf("scale=%s:%d:flags=lanczos", w, spec.Height))
 	}
 	if len(vf) > 0 {
 		args = append(args, "-vf", strings.Join(vf, ","))
@@ -250,6 +257,19 @@ func (r Runner) Encode(ctx context.Context, spec EncodeSpec) (EncodeResult, erro
 	info, err := r.Probe(ctx, tmp, true)
 	if err != nil {
 		return EncodeResult{}, err
+	}
+	// A size that does not match what was asked for means the scaler or the
+	// encoder silently changed the geometry; every downstream VMAF comparison
+	// would then be against a differently-shaped picture.
+	if spec.Width > 0 && (info.Width != spec.Width || info.Height != spec.Height) {
+		os.Remove(tmp)
+		return EncodeResult{}, fmt.Errorf("encode produced %dx%d, asked for %dx%d",
+			info.Width, info.Height, spec.Width, spec.Height)
+	}
+	if spec.NumFrames > 0 && info.NumFrames != spec.NumFrames {
+		os.Remove(tmp)
+		return EncodeResult{}, fmt.Errorf("encode produced %d frames, asked for %d",
+			info.NumFrames, spec.NumFrames)
 	}
 	if err := os.Rename(tmp, spec.Output); err != nil {
 		return EncodeResult{}, err
@@ -486,4 +506,92 @@ func (r Runner) Capability(ctx context.Context, listFlag string) (string, error)
 		return "", fmt.Errorf("%s %s: %w", r.FFmpeg, listFlag, err)
 	}
 	return string(out), nil
+}
+
+// ExtractSpec describes a lossless extraction of one frame range.
+type ExtractSpec struct {
+	Input      string
+	Output     string
+	StartFrame int
+	NumFrames  int
+	Codec      string // ffv1
+	PixFmt     string // must match the source to stay lossless
+	FPSNum     int
+	FPSDen     int
+}
+
+// Extract copies a frame range losslessly into its own file.
+//
+// The point is to pay the cost of seeking into a large source once per range
+// rather than once per job that needs it. Losslessness is what makes this safe:
+// the extracted clip is bit-identical to those source frames, so using it as
+// VMAF's reference measures the same thing as using the original.
+//
+// Trimming is by frame number through the select filter, never by -ss, so the
+// range is exact regardless of where keyframes land in the source. The frame
+// count is verified before the file is renamed into place: an extraction that
+// came up short would otherwise become a reference that silently misaligns
+// every score computed against it.
+func (r Runner) Extract(ctx context.Context, spec ExtractSpec) (EncodeResult, error) {
+	if spec.NumFrames <= 0 {
+		return EncodeResult{}, fmt.Errorf("extract: num_frames must be > 0")
+	}
+	if err := os.MkdirAll(filepath.Dir(spec.Output), 0o755); err != nil {
+		return EncodeResult{}, err
+	}
+	tmp := tempSibling(spec.Output)
+
+	vf := strings.Join([]string{
+		fmt.Sprintf("select=gte(n\\,%d)*lt(n\\,%d)", spec.StartFrame, spec.StartFrame+spec.NumFrames),
+		"setpts=N/FRAME_RATE/TB",
+	}, ",")
+
+	args := []string{
+		"-hide_banner", "-v", "error", "-nostdin", "-y",
+		"-i", spec.Input,
+		"-vf", vf,
+		"-an", "-sn", "-dn",
+		"-c:v", firstNonEmpty(spec.Codec, "ffv1"),
+		"-level", "3",
+	}
+	if spec.PixFmt != "" {
+		args = append(args, "-pix_fmt", spec.PixFmt)
+	}
+	if spec.FPSNum > 0 && spec.FPSDen > 0 {
+		args = append(args, "-r", fmt.Sprintf("%d/%d", spec.FPSNum, spec.FPSDen))
+	}
+	args = append(args, tmp)
+
+	start := time.Now()
+	if _, err := r.run(ctx, r.FFmpeg, args); err != nil {
+		os.Remove(tmp)
+		return EncodeResult{}, err
+	}
+	wall := time.Since(start).Seconds()
+
+	st, err := os.Stat(tmp)
+	if err != nil {
+		return EncodeResult{}, err
+	}
+	info, err := r.Probe(ctx, tmp, true)
+	if err != nil {
+		return EncodeResult{}, err
+	}
+	if info.NumFrames != spec.NumFrames {
+		os.Remove(tmp)
+		return EncodeResult{}, fmt.Errorf("extract produced %d frames, asked for %d (range [%d,%d) of %s)",
+			info.NumFrames, spec.NumFrames, spec.StartFrame, spec.StartFrame+spec.NumFrames, spec.Input)
+	}
+	if err := os.Rename(tmp, spec.Output); err != nil {
+		return EncodeResult{}, err
+	}
+	return EncodeResult{
+		OutputPath:  spec.Output,
+		Bytes:       st.Size(),
+		Frames:      info.NumFrames,
+		WallSeconds: wall,
+		Width:       info.Width,
+		Height:      info.Height,
+		CommandLine: CommandString(r.FFmpeg, args),
+	}, nil
 }

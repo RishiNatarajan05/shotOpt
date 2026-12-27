@@ -247,10 +247,8 @@ The default grid is `[1080, 720, 540, 360]`, but the Tears of Steel source is
 upscale, which is not a ladder rung any sane encoder ladder contains and would
 make the top of the grid measure the scaler rather than the encoder.
 
-Phase 2 therefore clamps the grid to the source height and reports which rungs
-were dropped, rather than silently encoding upscaled video. Unresolved question
-carried into Phase 2: whether to clamp, or to express the grid as fractions of
-the source height (1.0, 0.67, 0.5, 0.33) so that it adapts to any aspect ratio.
+**Resolved in Phase 2 by D21**: the grid is expressed as fractions of the
+source height, not as absolute heights.
 
 ### D15. Detection signal from FFmpeg, decisions from this project
 
@@ -367,6 +365,163 @@ different detector version fails loudly instead of being partly understood.
 
 ---
 
+### D21. Grid rungs are fractions of the source height
+
+`grid.fractions` holds `[1, 2/3, 1/2, 1/3]` and each is resolved against a
+specific source. On the 1920x800 test clip that is 1920x800, 1276x532, 960x400
+and 638x266; on a 1080p source it is exactly the conventional 1080/720/540/360
+ladder.
+
+Three options were considered for the problem D14 raised. Clamping the absolute
+ladder to the source height gives 800/720/540/360 here, which works but leaves
+the top two rungs 80 pixels apart, so the expensive end of the grid is nearly
+duplicated. Dropping rungs above the source gives 720/540/360, which loses the
+native rung entirely -- and with it the hull's high-quality anchor, shrinking
+the quality range over which Phase 3 can compute BD-rate at all. Fractions keep
+a native rung on every source, never upscale, and let one config file serve the
+three content types Phase 6 measures.
+
+The cost is that a rung's name is no longer a familiar number: "0.667 of
+source" is less recognisable than "720p". Records store the resolved width and
+height as well as the fraction, so a plot or a table can show either.
+
+`ResolveGrid` rounds each height down to an even number (yuv420p needs both
+dimensions even) and drops a fraction that collides with an earlier one on a
+particular source, rather than encoding the same rung twice under two names.
+
+### D22. The output resolution is decided here, not by ffmpeg
+
+`scale=-2:H` asks ffmpeg to derive the width from the source aspect and round it
+to an even number. That is convenient, but it makes the resolution of every
+encode in the study a property of the ffmpeg build rather than of this
+repository, and the rounding rule is not something this project controls or
+pins.
+
+`EncodeSpec` therefore carries an explicit `Width`, computed by `ResolveGrid`,
+and the encoder is given `scale=W:H`. `Encode` re-probes its own output and
+fails if the geometry is not what was asked for, because a silently resized
+encode would be compared against a differently-shaped reference and every VMAF
+number for it would be wrong without being obviously wrong.
+
+An ffmpeg-tagged test asks for 158x90 from a 320x180 source -- deliberately not
+the aspect-preserving 160 -- so the test fails if the width argument is ever
+ignored in favour of `-2`.
+
+### D23. Each shot is extracted once to a lossless clip
+
+The source is a 2.4 GB lossless FFV1 file, and trimming is by frame number
+through the `select` filter, which means decoding from frame zero to reach the
+range. Done per grid point, each of the 24 points for a shot would pay that
+twice -- once as the encoder's input, once as VMAF's reference -- so the search
+would spend most of its time seeking rather than encoding.
+
+Every shot is therefore extracted once to its own lossless FFV1 clip under
+`work/artifacts/mezz/`, and all 24 grid points read that small file. The cost
+becomes linear in shots instead of in grid jobs.
+
+Losslessness is what makes this safe rather than merely fast: the clip decodes
+to bit-identical pictures, so using it as VMAF's reference measures the same
+thing as using the original. An ffmpeg-tagged test proves that by comparing
+per-frame picture checksums (`framemd5`) of the extracted clip against the same
+range of the source. Only the checksum column is compared -- an extracted clip
+carries its own timebase, so the timestamps differ even when every picture is
+identical, and pictures are what VMAF compares.
+
+The extraction also happens to produce exactly the per-shot input artifact
+Phase 4's workers need, so it is not scaffolding that gets thrown away.
+
+### D24. Two cache levels: encode key, then score key
+
+The encode key covers everything that can change the encoded bytes: source
+hash, frame range, resolution, CRF, preset, pixel format, thread count, the
+SVT-AV1 parameter string, frame rate and the pinned tool versions. The score
+key is the encode key plus the VMAF model path, the upscaler flags and the
+reference geometry.
+
+Chaining them this way means changing the VMAF model or the scaler re-scores
+the existing encodes instead of re-encoding them -- which matters, because
+scoring and encoding cost about the same here (section 6) and re-encoding
+everything to answer a scoring question would double the bill. It also means a
+changed encoder setting changes the score key too, so a stale score can never be
+paired with a freshly produced encode.
+
+The encode thread count **is** in the key: SVT-AV1's parallelism affects its
+rate-control decisions, so two thread counts can produce different bytes at the
+same requested quality.
+
+The VMAF thread count is **not** in the key. libvmaf splits frames across
+threads but pools the per-frame scores identically either way, so including it
+would throw away every cached score the moment Phase 4 changes a worker's
+threading. That is a claim about somebody else's library, so it is checked
+against the library: an ffmpeg-tagged test scores the same encode at
+`n_threads=1` and `n_threads=4` and fails if the means differ. If it ever stops
+holding, the test says so and the field goes into the key.
+
+A reflection-driven unit test mutates every field of every key struct in turn
+and requires the key to change. A field added later and forgotten in
+`Canonical()` fails that test instead of silently serving stale results.
+
+### D25. One result file per job, named by its score key
+
+Results are not appended to a shared file. Each completed job writes
+`work/artifacts/grid/<score_key>.json`, and the rolled-up `grid.json` is
+regenerated from those at the end of a full run.
+
+This is a Phase 4 decision made early. Eight workers committing to one combined
+file would need a read-modify-write under a lock; separate files keyed by
+content make a commit a single atomic rename with no coordination at all, and a
+job re-run after a crash produces the same key and overwrites itself with the
+same answer.
+
+Each record also stores the exact canonical strings its two keys were hashed
+from. A cache miss that should have been a hit is then diagnosed by diffing two
+canonical strings field by field (`cache.Diff`) rather than by guessing which
+input moved.
+
+### D26. A cached artifact is re-probed; a corrupt record is an error
+
+Presence of a file at a cache path is not proof of a usable result. A cached
+encode is re-probed for frame count and geometry before it is reused, and a
+record that is present but fails validation is reported as an error rather than
+treated as a miss.
+
+The distinction matters: silently re-running over a corrupt record would hide
+whatever corrupted it, and the run would appear to succeed. Record validation
+rejects an impossible measurement outright -- zero bytes, a VMAF mean outside
+0..100 or outside its own min/max range, a frame range that disagrees with the
+frame count, an output resolution above the source, a score covering a different
+number of frames than the shot contains.
+
+That last check is the alignment guarantee carried forward from D7: a stored
+record asserts that VMAF compared exactly the frames the shot contains, no more
+and no fewer, and the store refuses to write one that does not.
+
+### D27. A partial run never writes the grid index
+
+`shotopt grid -shots 3` is how a single shot is re-run or the cost of the full
+search is measured on a sample. Such a run writes its per-job records, which are
+content-addressed and therefore always safe, but deliberately does not write
+`grid.json`. A partial index would look exactly like a completed search to the
+optimizer and to the plotting script, and nothing downstream would have any way
+to tell.
+
+`plot_rq.py` independently refuses to plot a shot with fewer records than the
+index's own `grid_points`, because a shot missing points would render as a
+shorter curve and be misread as a narrower operating range rather than as
+missing data.
+
+### D28. Bitrate comes from the frame count, not the container duration
+
+`bitrate_kbps` is computed from the shot's frame count and the source frame
+rate, not from the duration the container reports. Muxers round timestamps, and
+a shot 132 frames long at 24/1 has a duration this project knows exactly; taking
+it from Matroska instead would let a timestamp rounding shift a published rate
+number.
+
+For the same reason the optimizer's rate measure is bits per frame rather than
+kbps. Shots differ in length, quality is weighted by frame count in Phase 3, and
+bits per frame keeps rate and quality on the same footing.
+
 ## 5. Phase 0 measurements
 
 All figures below come from commands in this repo, on the machine described.
@@ -439,19 +594,139 @@ the new shot's second frame still differing sharply from the old one. Neighbour
 suppression over a 24-frame window keeps only the strongest frame of such a run,
 and 375 is correctly discarded.
 
-## 7. Phase status
+## 7. Phase 2 measurements
+
+Machine: Apple M4, 10 logical cores, 24 GB RAM, macOS 15.7.3 arm64.
+Tools: ffmpeg 7.1.1, SVT-AV1 3.1.0, libvmaf 3.0.0, model `vmaf_v0.6.1.json`.
+Source: `work/sources/tos_png_f4800+2880.mkv`, 1920x800, 24/1 fps, 2880 frames,
+lossless FFV1 cut from Tears of Steel (CC BY 3.0).
+Grid: 4 fractions x 6 CRFs = 24 points. 28 shots x 24 = **672 jobs**.
+
+Reproduce with `make detect && make grid && make grid-status && make plots`.
+
+### Cost of the full search
+
+```
+make grid            # 672 jobs, -jobs 2
+extract  : 26 shots extracted in 342.0s, 2 reused, 2.29 GiB of lossless mezzanines
+cache    : 48 of 672 jobs served from cache, 0 re-scored from an existing encode
+work     : 624 encodes (1506.1s), 624 scores (1587.1s)
+wall     : 2110.8s with -jobs 2
+index    : work/artifacts/grid.json (672 records)
+```
+
+Totals over all 672 records: **1585 s encoding + 1668 s scoring = 0.90
+core-hours** of search for 2 minutes of video. Wall time was 35.2 minutes.
+Artifacts: 2.4 GB of lossless per-shot clips, 551 MB of encodes, 36 MB of VMAF
+logs, 2.6 MB of result records.
+
+### Scoring does not get cheaper at lower resolutions
+
+| rung | jobs | encode s | score s | encodes GiB |
+|---|---|---|---|---|
+| 1920x800 (1.00) | 168 | 616 | 418 | 0.238 |
+| 1276x532 (0.67) | 168 | 394 | 422 | 0.132 |
+| 960x400 (0.50) | 168 | 320 | 415 | 0.082 |
+| 638x266 (0.33) | 168 | 255 | 413 | 0.047 |
+
+Encoding cost falls by 2.4x from the native rung to the smallest, as expected.
+Scoring cost is **flat within 2%**, because D6 upscales every encode back to
+1920x800 before comparing: VMAF always does the same amount of work whatever
+the encode's resolution.
+
+The consequence is that scoring is 51% of the search and does not shrink as the
+grid reaches down. Phase 4 therefore has to distribute score jobs, not just
+encode jobs -- scheduling only the encodes would leave more than half the work
+on one machine.
+
+### Local parallelism flattens at 2
+
+One shot (shot 3, 91 frames, all 24 points), re-run with `-force` at each
+setting:
+
+| `-jobs` | wall | speedup |
+|---|---|---|
+| 1 | 78.4 s | 1.00x |
+| 2 | 50.8 s | 1.54x |
+| 4 | 47.2 s | 1.66x |
+
+`-jobs 1` already averages about 6.3 cores of the 10 available: ffmpeg threads
+internally and libvmaf runs at `n_threads=4`. Beyond 2 concurrent jobs the
+machine is oversubscribed, and the per-job times confirm it -- total encode time
+across the same 24 jobs rises from 27.2 s at `-jobs 1` to 70.1 s at `-jobs 4`
+while wall time barely moves.
+
+This is a local-pool measurement, not a Phase 4 number. It is recorded here
+because it sets the expectation for where Phase 4's 1-to-8 worker scaling should
+flatten on this hardware, and because it is why `make grid` defaults to
+`-jobs 2`.
+
+### Cache behaviour
+
+A rerun of the completed search:
+
+```
+make grid-dry
+cached   : 672 of 672 jobs (100.0%)
+todo     : 0 jobs, 0 shot extractions
+status   : every job is cached; a rerun would do no encoding or scoring
+
+make grid
+cache    : 672 of 672 jobs served from cache, 0 re-scored from an existing encode
+work     : 0 encodes (0.0s), 0 scores (0.0s)
+wall     : 0.0s with -jobs 2
+```
+
+All 672 records have distinct score keys, and every one has
+`frames == encoded_frames == vmaf_frames`, so each score covered exactly the
+frames its shot contains.
+
+The first attempt at this rerun took **81.5 s** despite doing no encoding or
+scoring. All of it was `ffprobe -count_frames` re-verifying the 28 lossless
+clips, which means fully decoding 2.3 GB to re-establish something Extract had
+already verified before renaming each file into place. Matroska carries no
+`nb_frames` for an FFV1 stream, so there was nothing cheap to read back. The
+fix was the sidecar described in D23/`MezzMeta`: the verified frame count is
+written next to the clip when it is produced, and reuse checks the sidecar plus
+the clip's size on disk. That took the rerun to **0.0 s**.
+
+### What the grid shows about the premise
+
+Per-shot optimization can only beat a fixed ladder if shots differ. They do,
+by a lot. Interpolating along each shot's upper hull:
+
+- at **VMAF 90**, all 28 shots are reachable, and the bitrate they need spans
+  12,535 to 274,188 bits per frame -- a **21.9x spread** (cheapest: shot 15,
+  dearest: shot 6).
+- at **VMAF 95**, 26 of 28 shots are reachable, spanning
+  16,223 to 492,630 bits per frame -- a **30.4x spread**.
+
+Two shots (6 and 12, both high motion) do not reach VMAF 95 anywhere on the
+grid, even at native resolution and CRF 20. Phase 3's BD-rate must therefore be
+computed over the overlapping quality range only, which was already the plan,
+and this is the concrete reason it matters here.
+
+The resolution axis earns its place too: across all 28 shots the upper hulls
+use 165 native-resolution points and **101 points from the three smaller
+rungs**, and every one of the 28 shots has at least one sub-native point on its
+hull. A CRF-only search on one resolution would have missed those.
+
+`work/artifacts/plots/rq_overview.png` shows all 28 hulls on one pair of axes;
+the per-shot plots show each rung separately with its CRF labels.
+
+## 8. Phase status
 
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | environment, repo, CI, source fetch, sample encode+score | complete |
 | 1 | shot detection with a frame-exact manifest | complete |
-| 2 | encode grid, VMAF scoring, content-addressed cache | not started |
+| 2 | encode grid, VMAF scoring, content-addressed cache | complete |
 | 3 | convex hull, Lagrangian optimiser, HLS packaging, BD-rate | not started |
 | 4 | Postgres job DAG, leases, fencing, retries | not started |
 | 5 | chaos testing and invariant checks | not started |
 | 6 | benchmarks across content types, README | not started |
 
-## 8. Known limitations (carried forward, not hidden)
+## 9. Known limitations (carried forward, not hidden)
 
 - VMAF is one metric and a model; it does not capture banding or temporal
   artifacts well. Results are stated as VMAF results, not as "quality" results.
@@ -464,6 +739,15 @@ and 375 is correctly discarded.
 - Shot detection has no ground truth here. Correctness is argued from the tiling
   invariant (proved), agreement between two independent signals (measured), and
   visual review of every cut (the contact sheet) -- not from a labelled dataset.
-- The search itself is expensive. Phase 6 reports the total compute cost of the
-  grid alongside the savings it finds, because savings without that cost is half
-  a result.
+- The search itself is expensive: 0.90 core-hours for 2 minutes of video
+  (section 7). Phase 6 reports this alongside the savings it finds, because
+  savings without the cost is half a result.
+- VMAF scoring does not get cheaper at lower resolutions, because every encode
+  is upscaled to source resolution first. That is required for a fair
+  comparison (D6), but it means the grid cannot be made cheap by reaching
+  further down in resolution.
+- The grid is a fixed sweep, not a search. Nothing here tries fewer encodes by
+  predicting where the interesting part of a shot's curve is; 24 points per
+  shot are always measured. A smarter search is possible and is not attempted.
+- `-jobs` above 2 does not help on this machine (section 7), so the Phase 2
+  numbers come from a lightly parallel run. Phase 4 measures scaling properly.

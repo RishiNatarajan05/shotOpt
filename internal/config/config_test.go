@@ -50,9 +50,10 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	cases := map[string]func(*Config){
 		"preset too high":          func(c *Config) { c.Encode.Preset = 99 },
 		"zero threads":             func(c *Config) { c.Encode.Threads = 0 },
-		"empty heights":            func(c *Config) { c.Grid.Heights = nil },
+		"empty fractions":          func(c *Config) { c.Grid.Fractions = nil },
 		"empty crfs":               func(c *Config) { c.Grid.CRFs = nil },
-		"odd height":               func(c *Config) { c.Grid.Heights = []int{1081} },
+		"fraction above 1":         func(c *Config) { c.Grid.Fractions = []float64{1.5} },
+		"fraction at zero":         func(c *Config) { c.Grid.Fractions = []float64{0} },
 		"crf out of range":         func(c *Config) { c.Grid.CRFs = []int{64} },
 		"max below min":            func(c *Config) { c.Shots.MaxFrames = c.Shots.MinFrames - 1 },
 		"zero lease":               func(c *Config) { c.Workers.LeaseSeconds = 0 },
@@ -76,22 +77,77 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	}
 }
 
-func TestSortedGridIsDeterministic(t *testing.T) {
+func TestResolveGridIsDeterministicAndNeverUpscales(t *testing.T) {
 	cfg := Default()
-	cfg.Grid.Heights = []int{540, 1080, 720}
-	cfg.Grid.CRFs = []int{32, 20}
-	got := cfg.SortedGrid()
-	want := [][2]int{{1080, 20}, {1080, 32}, {720, 20}, {720, 32}, {540, 20}, {540, 32}}
-	if len(got) != len(want) {
-		t.Fatalf("got %d points, want %d", len(got), len(want))
+	cfg.Grid.Fractions = []float64{0.5, 1.0, 2.0 / 3.0}
+	cfg.Grid.CRFs = []int{30, 20}
+
+	// 1920x800 is this project's test clip: scope aspect, below 1080 tall.
+	pts, err := cfg.ResolveGrid(1920, 800)
+	if err != nil {
+		t.Fatalf("ResolveGrid: %v", err)
+	}
+	want := []GridPoint{
+		{Fraction: 1.0, Width: 1920, Height: 800, CRF: 20},
+		{Fraction: 1.0, Width: 1920, Height: 800, CRF: 30},
+		{Fraction: 2.0 / 3.0, Width: 1276, Height: 532, CRF: 20},
+		{Fraction: 2.0 / 3.0, Width: 1276, Height: 532, CRF: 30},
+		{Fraction: 0.5, Width: 960, Height: 400, CRF: 20},
+		{Fraction: 0.5, Width: 960, Height: 400, CRF: 30},
+	}
+	if len(pts) != len(want) {
+		t.Fatalf("got %d points, want %d: %+v", len(pts), len(want), pts)
 	}
 	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("point %d = %v, want %v", i, got[i], want[i])
+		if pts[i] != want[i] {
+			t.Errorf("point %d = %+v, want %+v", i, pts[i], want[i])
 		}
 	}
-	if n := cfg.GridSize(); n != len(want) {
-		t.Errorf("GridSize = %d, want %d", n, len(want))
+	for _, p := range pts {
+		if p.Width%2 != 0 || p.Height%2 != 0 {
+			t.Errorf("%+v has an odd dimension; yuv420p requires both even", p)
+		}
+		if p.Height > 800 || p.Width > 1920 {
+			t.Errorf("%+v is above the source: scoring would measure the upscaler", p)
+		}
+	}
+}
+
+func TestResolveGridDropsDuplicateRungs(t *testing.T) {
+	cfg := Default()
+	// On a 10-pixel-tall source these three fractions all round to height 6 or
+	// 10; the duplicates must collapse rather than be encoded twice.
+	cfg.Grid.Fractions = []float64{1.0, 0.99, 0.66, 0.65}
+	cfg.Grid.CRFs = []int{30}
+
+	pts, err := cfg.ResolveGrid(20, 10)
+	if err != nil {
+		t.Fatalf("ResolveGrid: %v", err)
+	}
+	seen := map[int]bool{}
+	for _, p := range pts {
+		if seen[p.Height] {
+			t.Fatalf("height %d appears twice in %+v", p.Height, pts)
+		}
+		seen[p.Height] = true
+	}
+}
+
+func TestResolveGridRejectsUnusableSource(t *testing.T) {
+	cfg := Default()
+	if _, err := cfg.ResolveGrid(0, 0); err == nil {
+		t.Error("ResolveGrid accepted a 0x0 source")
+	}
+	cfg.Grid.Fractions = []float64{0.01}
+	if _, err := cfg.ResolveGrid(20, 10); err == nil {
+		t.Error("ResolveGrid accepted a fraction that rounds to zero height")
+	}
+}
+
+func TestGridSizeIsNominal(t *testing.T) {
+	cfg := Default()
+	if n, want := cfg.GridSize(), len(cfg.Grid.Fractions)*len(cfg.Grid.CRFs); n != want {
+		t.Errorf("GridSize = %d, want %d", n, want)
 	}
 }
 

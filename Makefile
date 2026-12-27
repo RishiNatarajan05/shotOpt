@@ -19,6 +19,13 @@ CLIP         ?= work/sources/tos_$(SOURCE_MODE)_f$(START_FRAME)+$(CLIP_FRAMES).m
 ARTIFACTS    ?= work/artifacts
 MANIFEST     ?= $(ARTIFACTS)/shots.json
 SHEET        ?= $(ARTIFACTS)/contact_sheet.png
+GRID_INDEX   ?= $(ARTIFACTS)/grid.json
+PLOTS        ?= $(ARTIFACTS)/plots
+# Grid points worked on at once. Measured on an M4 (10 cores): the wall time
+# flattens at 2, because one ffmpeg encode plus its VMAF pass already keeps
+# about six cores busy. See DESIGN.md section 6.
+GRID_JOBS    ?= 2
+PY_PLOT      := $(if $(wildcard .venv/bin/python),./.venv/bin/python,python3)
 
 .DEFAULT_GOAL := help
 
@@ -92,6 +99,29 @@ contact-sheet-review:
 	python3 python/contact_sheet.py --manifest "$(MANIFEST)" \
 		--output "$(ARTIFACTS)/contact_sheet_review.png" --low-confidence-only
 
+## grid: PHASE 2 ACCEPTANCE - encode and score every shot at every grid point
+grid: build
+	@test -s "$(MANIFEST)" || { echo "missing $(MANIFEST); run 'make detect' first"; exit 1; }
+	./$(BIN) grid -config $(CONFIG) -manifest "$(MANIFEST)" -jobs $(GRID_JOBS)
+
+## grid-dry: enumerate the search and report how much of it is already cached
+grid-dry: build
+	@test -s "$(MANIFEST)" || { echo "missing $(MANIFEST); run 'make detect' first"; exit 1; }
+	./$(BIN) grid -config $(CONFIG) -manifest "$(MANIFEST)" -dry-run
+
+## grid-status: summarize a completed grid search
+grid-status: build
+	./$(BIN) grid-status -config $(CONFIG) -index "$(GRID_INDEX)"
+
+## grid-list: summarize the search and list every measured point
+grid-list: build
+	./$(BIN) grid-status -config $(CONFIG) -index "$(GRID_INDEX)" -list
+
+## plots: PHASE 2 ACCEPTANCE - rate-quality plot per shot (needs 'make venv')
+plots:
+	@test -s "$(GRID_INDEX)" || { echo "missing $(GRID_INDEX); run 'make grid' first"; exit 1; }
+	$(PY_PLOT) python/plot_rq.py --index "$(GRID_INDEX)" --out "$(PLOTS)"
+
 ## sample: PHASE 0 ACCEPTANCE - encode 5 s with SVT-AV1 and print its VMAF
 sample: build
 	@test -s "$(CLIP)" || { echo "missing $(CLIP); run 'make source' first"; exit 1; }
@@ -133,5 +163,6 @@ distclean: clean
 	rm -rf work .venv
 
 .PHONY: help build test test-go test-python test-ffmpeg test-race lint fmt doctor source \
+	grid grid-dry grid-status grid-list plots \
 	detect shots shots-list contact-sheet contact-sheet-review \
 	sample sample-json db-up db-down db-reset venv clean distclean
