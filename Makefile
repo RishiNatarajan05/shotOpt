@@ -154,6 +154,34 @@ serve:
 	@echo "open http://localhost:8000/hls/master.m3u8"
 	@cd "$(ARTIFACTS)" && python3 -m http.server 8000
 
+## run: PHASE 4 ACCEPTANCE - enqueue the DAG and run it on a pool of workers
+run: build
+	./$(BIN) run -config $(CONFIG) $(if $(WORKERS),-workers $(WORKERS)) $(if $(LEASE),-lease $(LEASE))
+
+## run-fresh: same, but drop the job tables first
+run-fresh: build
+	./$(BIN) run -config $(CONFIG) -fresh $(if $(WORKERS),-workers $(WORKERS)) $(if $(LEASE),-lease $(LEASE))
+
+## run-force: redo every job ignoring the cache; use this for scaling numbers
+run-force: build
+	./$(BIN) run -config $(CONFIG) -fresh -force $(if $(WORKERS),-workers $(WORKERS))
+
+## worker: start one worker process against an already-enqueued run
+worker: build
+	./$(BIN) worker -config $(CONFIG) $(if $(WORKER_ID),-id $(WORKER_ID))
+
+## status: show live progress of the current run
+status: build
+	./$(BIN) status -config $(CONFIG)
+
+## watch: refresh the status until the run finishes
+watch: build
+	./$(BIN) status -config $(CONFIG) -watch 2s
+
+## test-postgres: queue integration tests (needs 'make db-up')
+test-postgres:
+	go test -tags postgres -count=1 ./internal/queue/
+
 ## sample: PHASE 0 ACCEPTANCE - encode 5 s with SVT-AV1 and print its VMAF
 sample: build
 	@test -s "$(CLIP)" || { echo "missing $(CLIP); run 'make source' first"; exit 1; }
@@ -197,5 +225,6 @@ distclean: clean
 .PHONY: help build test test-go test-python test-ffmpeg test-race lint fmt doctor source \
 	grid grid-dry grid-status grid-list plots \
 	optimize optimize-list package bdrate results serve \
+	run run-fresh run-force worker status watch test-postgres \
 	detect shots shots-list contact-sheet contact-sheet-review \
 	sample sample-json db-up db-down db-reset venv clean distclean

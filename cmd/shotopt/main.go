@@ -67,6 +67,12 @@ func main() {
 		err = cmdOptimize(os.Args[2:])
 	case "package":
 		err = cmdPackage(ctx, os.Args[2:])
+	case "run":
+		err = cmdRun(ctx, os.Args[2:])
+	case "worker":
+		err = cmdWorker(ctx, os.Args[2:])
+	case "status":
+		err = cmdStatus(ctx, os.Args[2:])
 	case "version":
 		fmt.Printf("shotopt %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -96,6 +102,9 @@ commands:
   grid-status  summarize a completed grid search
   optimize  choose one encode per shot and write the selection
   package   write the chosen shots as a playable HLS stream
+  run       enqueue the job DAG and run it on a pool of worker processes
+  worker    claim and execute jobs from the queue until the run finishes
+  status    show live progress of the current run
   sample    encode a short clip with SVT-AV1 and print its measured VMAF
   version   print version
 
@@ -930,7 +939,7 @@ func cmdOptimize(argv []string) error {
 	if err != nil {
 		return err
 	}
-	shots, err := opt.FromRecords(idx.Records, idx.GridPoints)
+	shots, err := opt.Shots(idx)
 	if err != nil {
 		return err
 	}
@@ -944,55 +953,13 @@ func cmdOptimize(argv []string) error {
 		kind, target = opt.TargetBitrate, *targetKbps
 	}
 
-	res, err := opt.Solve(shots, kind, target, fps, cfg.Opt.BisectIterations, cfg.Opt.Tolerance)
+	sel, err := opt.BuildSelection(idx, cfg, idxPath, kind, target)
 	if err != nil {
 		return err
 	}
+	res := sel.Result
+	perShot := sel.Curves[2]
 
-	ladder, err := opt.FixedLadder(shots, cfg, idx.SourceWidth, idx.SourceHeight, fps)
-	if err != nil {
-		return err
-	}
-	perTitle, err := opt.PerTitle(shots, cfg, idx.SourceWidth, idx.SourceHeight, fps)
-	if err != nil {
-		return err
-	}
-	perShot, err := opt.PerShotAchievable(shots, fps)
-	if err != nil {
-		return err
-	}
-	// The quality sweep is kept as reported operating points, not as the
-	// curve: each entry says how close the search got to a requested target,
-	// which is the duality gap in the units a user asked in.
-	_, sweep, err := opt.PerShot(shots, cfg, fps)
-	if err != nil {
-		return err
-	}
-
-	var rungs []string
-	for _, r := range cfg.Ladder.Rungs {
-		rungs = append(rungs, fmt.Sprintf("%.4f of source at crf %d", r.Fraction, r.CRF))
-	}
-
-	sel := opt.Selection{
-		Schema:       opt.SelectionSchema,
-		GridIndex:    idxPath,
-		SourcePath:   idx.SourcePath,
-		SourceSHA256: idx.SourceSHA256,
-		SourceWidth:  idx.SourceWidth,
-		SourceHeight: idx.SourceHeight,
-		FPSNum:       idx.FPSNum,
-		FPSDen:       idx.FPSDen,
-		Frames:       res.Solution.TotalFrames,
-		Target:       kind,
-		TargetAt:     target,
-		Result:       res,
-		Curves:       []opt.Curve{ladder, perTitle, perShot},
-		Ladder:       rungs,
-		Sweep:        sweep,
-		EncodeKey:    idx.EncodeKey,
-		Tools:        idx.ToolVersions,
-	}
 	out := *outPath
 	if out == "" {
 		out = filepath.Join(cfg.Paths.Artifacts, "selection.json")
@@ -1070,15 +1037,6 @@ func cmdOptimize(argv []string) error {
 	fmt.Println()
 	fmt.Printf("selection : %s\n", out)
 	return nil
-}
-
-func sortedKeys(m map[string]int) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 func sortedIntKeys(m map[int]int) []int {

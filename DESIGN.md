@@ -724,6 +724,180 @@ lose most of their precision otherwise; a test checks that a curve with every
 rate halved still comes out at exactly -50% even when its VMAF values sit
 between 95 and 99.5.
 
+### D39. pgx/v5, the project's first non-stdlib Go dependency
+
+Phases 0 to 3 are stdlib-only, including a hand-written comment stripper rather
+than a YAML library (D8). A Postgres client is not something to hand-write, so
+the rule gives way here.
+
+pgx/v5 over lib/pq because lib/pq is in maintenance mode, and over the
+database/sql adapter because the native interface gives a connection pool and
+real Postgres types without a second abstraction in the way. Five modules
+arrive in total (pgx, puddle, pgpassfile, pgservicefile, x/text, x/sync), all
+small and all from the same maintainer.
+
+Nothing in the queue uses a Postgres extension. The schema is plain SQL, so
+the fallback if pgx were ever a problem is a different driver, not a different
+design.
+
+### D40. Encode and score are separate DAG stages
+
+Phase 2 ran them as one unit, which was right for a single machine: the encode
+was already in memory and on disk when scoring began.
+
+Distributing changes the arithmetic. Section 7 measured scoring at 51% of the
+search's wall time, and scoring is flat across resolutions because every
+encode is upscaled to source before VMAF. Keeping them fused would make the
+smallest schedulable unit an encode-plus-score, capping what more workers can
+buy at about half the hardware.
+
+The cost is that an encode becomes an artifact one worker writes and another
+reads. The score handler therefore re-probes the encode's geometry and frame
+count rather than trusting the path, since the process that wrote it may have
+been killed partway. Phase 2's atomic rename (D21) is what makes that check
+sufficient: a file at a cache path is either complete or absent.
+
+### D41. Workers are processes, not goroutines
+
+Phase 5 kills workers with SIGKILL at random points. A signal cannot target a
+goroutine, and a panicking goroutine runs deferred cleanup that a killed
+process does not.
+
+A goroutine pool would have let the fault-injection harness test only the
+failures it chose to simulate. Separate processes mean the failure is real:
+the operating system destroys the worker mid-syscall with its ffmpeg child
+still running, and the queue has to cope with what is actually left behind.
+
+`shotopt run` starts and supervises the pool; `shotopt worker` is one worker
+and can be started by hand or by a chaos script.
+
+### D42. Fencing tokens, not just leases
+
+A lease alone does not prevent a double commit. A worker can be paused past
+its lease -- by SIGSTOP, by swap, by a long GC pause -- have its job given to
+someone else, and then wake up and write its result. The queue would accept
+both.
+
+Every claim increments the job's fence, and the reaper increments it again
+when it requeues an expired lease. A worker carries the fence it was issued
+and presents it on every heartbeat and on the final write, which is
+conditional on it:
+
+    where id = $1 and fence = $2 and state = 'running'
+
+A worker that lost its job matches zero rows and is told so. Under the
+concurrent-expiry test -- six workers, 25 jobs, leases of 20 to 80 ms, a
+reaper running every 10 ms -- 25 commits were accepted for 25 jobs, with the
+losers' commits all rejected.
+
+The same condition guards Fail and Complete. A stale failure must not consume
+an attempt from the worker that now holds the job, and a stale completion must
+not release the job's dependents: a dependent made ready on the strength of a
+rejected result would be reading an artifact nobody committed.
+
+### D43. Every worker reaps, on its own ticker
+
+This was wrong twice before it was right, and both mistakes are worth
+recording because both produced a hang rather than an error.
+
+The first version ran the reaper in one designated worker. Killing that worker
+left nobody to return expired leases. A run with four jobs outstanding sat
+with two rows in 'running' whose leases were ten minutes past expiry, and it
+would have sat there forever.
+
+The second version ran the reaper inside the claim loop, so it fired only
+between jobs. A worker busy on a long encode reaped nothing for the length of
+that encode -- which is exactly when another worker is most likely to have
+died.
+
+Now every worker runs a reaper in its own goroutine on a ticker at a quarter
+of the lease. Reaping is an UPDATE whose WHERE clause matches only genuinely
+expired rows, so several workers doing it concurrently is cheap and correct,
+and there is no single point of failure. Recovery time is bounded by the lease
+plus the reap interval rather than by whatever job happens to be running.
+
+### D44. A dead job kills everything downstream of it
+
+Phase 5's first invariant is that every job reaches a terminal state. A job
+whose input will never exist would otherwise sit pending forever, and a chaos
+run would hang instead of failing -- the worst outcome, because a hang looks
+the same as slow progress.
+
+When a job exhausts its attempts, every job transitively downstream of it is
+marked dead in the same transaction, with the reason recorded. A dependent
+that is already running is spared: it has its input already, it may well
+succeed, and killing it would create exactly the stale-result race the fence
+exists to prevent.
+
+### D45. Claiming uses FOR UPDATE SKIP LOCKED
+
+Two workers claiming at the same instant must take different jobs. A plain
+SELECT then UPDATE hands the same row to both. A lock or a counter makes them
+queue behind each other, serialising the one operation that has to be
+concurrent.
+
+SKIP LOCKED makes the second claimer step over the row the first has locked
+and take the next one. The test starts eight workers against 40 jobs and
+asserts no job is ever handed out twice; it was written to fail against the
+naive version.
+
+### D46. The run id is a hash of what makes runs comparable
+
+Source content, encode identity, shot count, grid size and target. Two
+invocations that agree on all of those join the same run and share its
+progress, so a scheduler can be restarted mid-run and simply re-enqueue.
+Change any of them and the id changes, so a new run starts rather than mixing
+results computed under different settings into one grid.
+
+Enqueue is idempotent on top of that: jobs are unique on (run, kind, key),
+inserts conflict-do-nothing, and dependency counts are recomputed against
+what has already finished rather than from scratch. Re-enqueueing a plan whose
+first stage is done does not resurrect it, and does not leave the run waiting
+on its own history.
+
+### D47. Job keys are the Phase 2 cache keys
+
+An encode job is keyed by its encode cache key and a score job by its score
+key, so job identity and artifact identity are the same thing. A job that runs
+twice writes the same path with the same content, and a worker's result is
+reproducible by anyone who can rebuild the plan.
+
+Payloads carry identity, not parameters. A worker rebuilds the plan from the
+manifest and config and looks the job up, so a payload cannot drift out of
+step with the configuration the way a copy of the parameters could. A key the
+worker cannot resolve is a hard error naming the likely cause -- the worker's
+config or manifest differs from the scheduler's -- rather than a skipped job.
+
+### D48. The distributed and single-machine paths share their code
+
+Phase 4's acceptance is that a distributed run produces the same selection as
+a single-machine one. That comparison means very little if the two paths are
+two implementations that happen to agree today.
+
+So the worker does not reimplement anything. `grid.EncodeOne`, `grid.ScoreOne`
+and `grid.ExtractOne` were factored out of the Phase 2 runner and are called
+by both; `grid.BuildIndex` builds grid.json for both; `opt.BuildSelection` was
+factored out of the optimize command and is called by both. The refactor was
+checked by rerunning the Phase 3 command and confirming the output was
+unchanged before any worker existed.
+
+### D49. Workers honour the Phase 2 cache
+
+A score already in the store was computed from the same inputs under the same
+tool versions, so recomputing it yields the same number at full cost. Without
+the check a rerun would re-score the whole grid: 672 jobs and about 28 minutes
+of work to reproduce numbers already on disk.
+
+`shotopt run -force` bypasses it. Scaling measurements must use it, because a
+cached run measures the cache rather than the workers.
+
+### D50. Encoder threads stay fixed regardless of worker count
+
+`encode.threads` is per encode and does not change with the number of workers.
+Letting it vary would mean a 1-worker run and an 8-worker run were using
+different amounts of CPU per job, and the speedup curve would be measuring two
+things at once. Phase 6 reports the fixed value alongside the numbers.
+
 ## 5. Phase 0 measurements
 
 All figures below come from commands in this repo, on the machine described.
@@ -1008,7 +1182,117 @@ timeline built from those durations is self-consistent and gap-free, but it is
 0.02 s short. Fixing it means writing the encodes with a finer timebase, which
 would invalidate the whole Phase 2 cache; it is recorded here rather than done.
 
-## 9. Phase status
+## 9. Phase 4 measurements
+
+Same machine, tools and source as sections 7 and 8. Postgres 17 in Docker;
+encode and score still run natively on the host (D3).
+
+### The DAG
+
+```
+make run-fresh WORKERS=4
+dag       : 1374 jobs
+            extract   28
+            encode    672
+            score     672
+            optimize  1
+            package   1
+```
+
+### Acceptance 1: the distributed run reproduces the single-machine run
+
+Both `work/artifacts/grid.json` and `work/artifacts/selection.json` came out
+**byte-for-byte identical** to the Phase 3 single-machine artifacts.
+
+That first comparison was on a fully cached run, which only proves the cache
+was honoured. To test the compute path, the records for shots 3 and 11 were
+deleted and the run repeated on 6 workers, recomputing 48 grid points for
+real (165.5 s wall, 780% CPU):
+
+```
+compared 48 regenerated records against the originals
+mismatches in measured fields: 0
+```
+
+Every VMAF mean matched to six decimal places and every byte count exactly;
+only `created_at` and the wall-time fields differ, as they must. The selection
+remained byte-identical.
+
+### Acceptance 2: lease expiry and stale commits
+
+23 integration tests against a real Postgres (`make db-up && make
+test-postgres`). Stock Postgres semantics are what is under test, so a fake
+would test nothing worth testing.
+
+The ones that carry the safety argument:
+
+| test | what it establishes |
+|---|---|
+| `TestConcurrentClaimsNeverHandOutTheSameJobTwice` | 8 workers, 40 jobs, no job claimed twice |
+| `TestAnExpiredLeaseIsReturnedToTheQueue` | reaped job is reclaimable, with a higher fence |
+| `TestAStaleWorkerCannotCommitAfterItsJobWasReassigned` | the slow worker's commit is refused; the result on disk is the live holder's |
+| `TestHeartbeatFailsOnceTheLeaseHasBeenReassigned` | a worker learns it lost the job instead of finishing it |
+| `TestAStaleCompletionDoesNotReleaseDependents` | a rejected result does not start downstream work |
+| `TestADeadJobKillsEverythingDownstreamOfIt` | 4 of 4 jobs terminal after one unrecoverable failure |
+| `TestNoJobCommitsTwiceUnderConcurrentExpiry` | 6 workers, 25 jobs, 20-80 ms leases, reaper every 10 ms |
+
+The last one is the closest thing here to Phase 5:
+
+```
+25 jobs, 25 accepted commits, final states map[done:25]
+```
+
+### Acceptance 3: live progress
+
+```
+  stage     pending   ready running    done    dead   total  progress
+  extract         0       0       0      28       0      28  [########################] 100%
+  encode          0     240       0     432       0     672  [###############.........]  64%
+  score         240       0       4     428       0     672  [###############.........]  64%
+  optimize        1       0       0       0       0       1  [........................]   0%
+  package         1       0       0       0       0       1  [........................]   0%
+
+  total         242     240       4     888       0    1374  [###############.........]  65%
+
+  workers holding a lease:
+    w1                       1 job(s), lease to 19:18:44
+```
+
+`make watch` refreshes it. The query takes no locks, so polling does not slow
+the run.
+
+### Killing workers for real
+
+Not the Phase 5 harness, which is 20 seeded runs with a recovery-time
+distribution. This is one manual demonstration that the design survives a real
+SIGKILL before that work starts.
+
+Two of four workers SIGKILLed mid-run, 15 s lease:
+
+```
+lease     : 15s, reaped every 3s by every worker
+[w4] reaped 1 expired leases, 0 dead
+[w4] done: 430 claimed, 430 completed, 0 failed, 0 lost to a stale lease
+[w2] done: 425 claimed, 425 completed, 0 failed, 0 lost to a stale lease
+[w3] done: 428 claimed, 428 completed, 0 failed, 0 lost to a stale lease
+
+  state   : FINISHED, all 1374 jobs done
+wall      : 113.0 s with 4 workers
+```
+
+The surviving workers finished the run, the one in-flight job the killed
+workers held was reaped and redone, and the selection stayed byte-identical.
+
+**This demonstration found a real bug.** The first attempt hung. The reaper
+then lived in one designated worker and ran only between claims; that worker
+was one of the two killed, so expired leases were never returned. Four jobs
+sat in `running` with leases ten minutes past expiry. D43 records the fix --
+every worker reaps, on its own ticker -- and the rerun above is after it.
+
+No throughput or speedup numbers are reported here. Measuring scaling needs
+`-force` runs at 1, 2, 4 and 8 workers with repetitions, which is Phase 6.
+
+## 10. Phase status
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -1020,7 +1304,7 @@ would invalidate the whole Phase 2 cache; it is recorded here rather than done.
 | 5 | chaos testing and invariant checks | not started |
 | 6 | benchmarks across content types, README | not started |
 
-## 10. Known limitations (carried forward, not hidden)
+## 11. Known limitations (carried forward, not hidden)
 
 - VMAF is one metric and a model; it does not capture banding or temporal
   artifacts well. Results are stated as VMAF results, not as "quality" results.
@@ -1055,6 +1339,18 @@ would invalidate the whole Phase 2 cache; it is recorded here rather than done.
 - BD-rate against the fixed ladder depends on which CRF was assigned to which
   rung (D29). That choice was made blind, but a different blind choice would
   give a different number.
+- Recovery from a killed worker is bounded by the lease plus the reap interval
+  (18 s at the settings above), because a dead worker is detected only by its
+  lease expiring. A worker that shuts down cleanly could release its job
+  immediately; none does yet.
+- The SIGKILL demonstration in section 9 is one manual run, not a distribution.
+  Phase 5 replaces it with seeded chaos runs and reports recovery times.
+- A score job may run on a worker that did not produce its encode. On one
+  machine every worker shares the disk, so this costs nothing. On real
+  separate machines the encode would have to move, and the storage interface
+  exists for that but has only a local-disk implementation.
+- No scaling numbers yet. Phase 4 establishes that distributed output is
+  correct; Phase 6 measures what it buys.
 - Only one source is measured so far. Every Phase 3 figure is for one
   two-minute animated clip; Phase 6 adds live action and high motion, and the
   numbers may not survive the change of content.

@@ -27,9 +27,11 @@ jobs:
       - name: go vet
         run: |
           go vet ./...
-          # The ffmpeg-tagged integration tests are not run here (no libsvtav1 or
-          # libvmaf on the runner) but must still compile.
+          # The ffmpeg- and postgres-tagged integration tests are not run here
+          # (the runner has no libsvtav1, libvmaf or database) but must still
+          # compile, or they would rot unnoticed between the phases that use them.
           go vet -tags ffmpeg ./...
+          go vet -tags postgres ./...
 
       - name: build
         run: go build ./...

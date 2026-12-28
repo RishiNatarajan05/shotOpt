@@ -160,21 +160,7 @@ func (r *Runner) Run(ctx context.Context, p *Plan) ([]Record, Stats, error) {
 		return records, st, nil
 	}
 
-	idx := Index{
-		Schema:       IndexSchema,
-		Manifest:     p.ManifestPath,
-		SourcePath:   p.Manifest.Source.Path,
-		SourceSHA256: p.Manifest.Source.SHA256,
-		SourceWidth:  p.Manifest.Source.Width,
-		SourceHeight: p.Manifest.Source.Height,
-		FPSNum:       p.Manifest.Source.FPSNum,
-		FPSDen:       p.Manifest.Source.FPSDen,
-		Shots:        len(p.Manifest.Shots),
-		GridPoints:   len(p.Points),
-		EncodeKey:    r.Cfg.EncodeKey(),
-		ToolVersions: toolMap(p),
-		Records:      records,
-	}
+	idx := BuildIndex(p, r.Cfg, records)
 	if err := WriteIndex(p.IndexPath, idx); err != nil {
 		return nil, st, err
 	}
@@ -205,11 +191,9 @@ func (r *Runner) one(ctx context.Context, p *Plan, j Job) (*Record, jobStats, er
 		}
 	}
 
-	src := p.Manifest.Source
-
 	// The encode is reusable independently of the score: changing the VMAF
 	// model or the upscaler means re-scoring, not re-encoding.
-	encRes, reused, err := r.encodeOrReuse(ctx, j)
+	encRes, reused, err := r.EncodeOne(ctx, j)
 	if err != nil {
 		return nil, js, err
 	}
@@ -220,6 +204,84 @@ func (r *Runner) one(ctx context.Context, p *Plan, j Job) (*Record, jobStats, er
 		js.EncodeSeconds = encRes.WallSeconds
 	}
 	js.EncodedBytes = encRes.Bytes
+
+	rec, scoreSeconds, err := r.ScoreOne(ctx, p, j, encRes)
+	if err != nil {
+		return nil, js, err
+	}
+	js.Scored = 1
+	js.ScoreSeconds = scoreSeconds
+	return rec, js, nil
+}
+
+// EncodeOne produces the encode for one grid point, or reuses the one already
+// on disk. It is exported because the Phase 4 worker runs exactly this, so the
+// distributed path cannot drift from the single-machine path that produced the
+// measurements in DESIGN.md.
+//
+// Returns whether the encode was reused rather than produced, since a reused
+// encode contributes no wall time and must not be counted as if it did.
+func (r *Runner) EncodeOne(ctx context.Context, j Job) (ffx.EncodeResult, bool, error) {
+	return r.encodeOrReuse(ctx, j)
+}
+
+// ProbeEncode re-reads an encode already on disk and checks its geometry and
+// frame count. A score job that did not do its own encode calls this: it is
+// both how the worker learns the encode's size and a corruption check on an
+// artifact written by another process.
+func (r *Runner) ProbeEncode(ctx context.Context, j Job) (ffx.EncodeResult, bool, error) {
+	return r.probeExistingEncode(ctx, j)
+}
+
+// ExtractOne produces one shot's lossless clip, or reports that a usable one is
+// already there. Separated from extractAll so a worker can take a single
+// extraction as a job.
+func (r *Runner) ExtractOne(ctx context.Context, p *Plan, mz Shot) (reused bool, res ffx.EncodeResult, err error) {
+	src := p.Manifest.Source
+	if ok, err := r.mezzanineUsable(ctx, mz, src.Width, src.Height); err != nil {
+		return false, res, err
+	} else if ok {
+		return true, res, nil
+	}
+	res, err = r.FFX.Extract(ctx, ffx.ExtractSpec{
+		Input:      src.Path,
+		Output:     mz.Path,
+		StartFrame: mz.Shot.StartFrame,
+		NumFrames:  mz.Shot.Frames,
+		Codec:      MezzanineCodec,
+		PixFmt:     src.PixFmt,
+		FPSNum:     src.FPSNum,
+		FPSDen:     src.FPSDen,
+	})
+	if err != nil {
+		return false, res, fmt.Errorf("extract shot %d: %w", mz.Shot.Index, err)
+	}
+	if err := WriteMeta(mz.MetaPath(), MezzMeta{
+		Schema:     MezzMetaSchema,
+		Key:        mz.Key,
+		ShotIndex:  mz.Shot.Index,
+		StartFrame: mz.Shot.StartFrame,
+		EndFrame:   mz.Shot.EndFrame,
+		Frames:     res.Frames,
+		Width:      res.Width,
+		Height:     res.Height,
+		Bytes:      res.Bytes,
+		Codec:      MezzanineCodec,
+	}); err != nil {
+		return false, res, fmt.Errorf("record shot %d extraction: %w", mz.Shot.Index, err)
+	}
+	return false, res, nil
+}
+
+// ScoreOne scores an encode against its shot's lossless clip and writes the
+// finished record to the store.
+//
+// encRes carries the encode's measured facts. When a different worker produced
+// the encode, its wall time comes back through the queue rather than being
+// re-measured or invented, so the encode-time totals in a distributed run mean
+// the same thing as in a local one.
+func (r *Runner) ScoreOne(ctx context.Context, p *Plan, j Job, encRes ffx.EncodeResult) (*Record, float64, error) {
+	src := p.Manifest.Source
 
 	vmafRes, err := r.FFX.VMAF(ctx, ffx.VMAFSpec{
 		Distorted: j.EncodePath,
@@ -236,10 +298,8 @@ func (r *Runner) one(ctx context.Context, p *Plan, j Job) (*Record, jobStats, er
 		LogPath:      j.VMAFLogPath,
 	})
 	if err != nil {
-		return nil, js, err
+		return nil, 0, err
 	}
-	js.Scored = 1
-	js.ScoreSeconds = vmafRes.WallSeconds
 
 	fps := src.FPS()
 	durationSec := 0.0
@@ -296,9 +356,9 @@ func (r *Runner) one(ctx context.Context, p *Plan, j Job) (*Record, jobStats, er
 	}
 
 	if err := r.Store.Put(rec); err != nil {
-		return nil, js, err
+		return nil, vmafRes.WallSeconds, err
 	}
-	return &rec, js, nil
+	return &rec, vmafRes.WallSeconds, nil
 }
 
 // encodeOrReuse returns facts about the encode at j.EncodePath, producing it if
@@ -369,46 +429,20 @@ func (r *Runner) probeExistingEncode(ctx context.Context, j Job) (ffx.EncodeResu
 // extractAll produces each shot's lossless clip, reusing one already on disk
 // whose frame count and geometry check out.
 func (r *Runner) extractAll(ctx context.Context, p *Plan, st *Stats) error {
-	src := p.Manifest.Source
 	for i, mz := range p.Mezzanines {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if ok, err := r.mezzanineUsable(ctx, mz, src.Width, src.Height); err != nil {
+		reused, res, err := r.ExtractOne(ctx, p, mz)
+		if err != nil {
 			return err
-		} else if ok {
+		}
+		if reused {
 			if fi, err := os.Stat(mz.Path); err == nil {
 				st.MezzanineBytes += fi.Size()
 			}
 			st.MezzReused++
 			continue
-		}
-		res, err := r.FFX.Extract(ctx, ffx.ExtractSpec{
-			Input:      src.Path,
-			Output:     mz.Path,
-			StartFrame: mz.Shot.StartFrame,
-			NumFrames:  mz.Shot.Frames,
-			Codec:      MezzanineCodec,
-			PixFmt:     src.PixFmt,
-			FPSNum:     src.FPSNum,
-			FPSDen:     src.FPSDen,
-		})
-		if err != nil {
-			return fmt.Errorf("extract shot %d: %w", mz.Shot.Index, err)
-		}
-		if err := WriteMeta(mz.MetaPath(), MezzMeta{
-			Schema:     MezzMetaSchema,
-			Key:        mz.Key,
-			ShotIndex:  mz.Shot.Index,
-			StartFrame: mz.Shot.StartFrame,
-			EndFrame:   mz.Shot.EndFrame,
-			Frames:     res.Frames,
-			Width:      res.Width,
-			Height:     res.Height,
-			Bytes:      res.Bytes,
-			Codec:      MezzanineCodec,
-		}); err != nil {
-			return fmt.Errorf("record shot %d extraction: %w", mz.Shot.Index, err)
 		}
 		st.MezzExtracted++
 		st.MezzSeconds += res.WallSeconds
@@ -481,6 +515,31 @@ func (r *Runner) mezzanineUsable(ctx context.Context, mz Shot, w, h int) (bool, 
 		return false, err
 	}
 	return true, nil
+}
+
+// BuildIndex assembles the rolled-up grid.json contents from a plan and the
+// records of a finished search.
+//
+// Exported because the Phase 4 optimize worker writes the same file from
+// records gathered off the queue. Having one constructor is what keeps a
+// distributed grid.json byte-identical to a single-machine one, which is how
+// Phase 4's acceptance check is able to be a file comparison.
+func BuildIndex(p *Plan, cfg config.Config, records []Record) Index {
+	return Index{
+		Schema:       IndexSchema,
+		Manifest:     p.ManifestPath,
+		SourcePath:   p.Manifest.Source.Path,
+		SourceSHA256: p.Manifest.Source.SHA256,
+		SourceWidth:  p.Manifest.Source.Width,
+		SourceHeight: p.Manifest.Source.Height,
+		FPSNum:       p.Manifest.Source.FPSNum,
+		FPSDen:       p.Manifest.Source.FPSDen,
+		Shots:        len(p.Manifest.Shots),
+		GridPoints:   len(p.Points),
+		EncodeKey:    cfg.EncodeKey(),
+		ToolVersions: toolMap(p),
+		Records:      records,
+	}
 }
 
 func toolMap(p *Plan) map[string]string {

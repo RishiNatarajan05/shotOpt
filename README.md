@@ -5,12 +5,14 @@ every shot across a grid of resolutions and CRFs, scores each encode with VMAF,
 and then chooses one encode per shot so that total bitrate is minimised at a
 target quality. Encode and score work runs on a fault-tolerant worker pool.
 
-**Status: Phases 0-3 of 6 complete.** No worker-scaling or fault-tolerance
-results exist yet, and only one source has been measured. Measurements so far
+**Status: Phases 0-4 of 6 complete.** No worker-scaling numbers exist yet, the
+fault-tolerance evidence is one manual kill rather than a distribution, and
+only one source has been measured. Measurements so far
 are in DESIGN.md ([Phase 0](DESIGN.md#5-phase-0-measurements),
 [Phase 1](DESIGN.md#6-phase-1-measurements),
 [Phase 2](DESIGN.md#7-phase-2-measurements),
-[Phase 3](DESIGN.md#8-phase-3-measurements)).
+[Phase 3](DESIGN.md#8-phase-3-measurements),
+[Phase 4](DESIGN.md#9-phase-4-measurements)).
 
 Current result, on one 2-minute animated clip (Tears of Steel, 1920x800):
 per-shot selection needs **22.9% fewer bits than a fixed ladder** and **8.5%
@@ -143,6 +145,46 @@ mid-stream resolution changes at `TARGET_VMAF=80`. That is a full decode by
 ffmpeg, **not** a check that a browser plays it; browser playback is
 unverified.
 
+### Running it distributed
+
+The same work, as a DAG on a Postgres-backed queue:
+
+```bash
+make db-up                      # Postgres 17 in Docker
+make run-fresh WORKERS=4        # enqueue 1374 jobs and run them
+make watch                      # live progress, refreshed
+```
+
+```
+dag       : 1374 jobs
+            extract   28
+            encode    672
+            score     672
+            optimize  1
+            package   1
+```
+
+Encode and score are separate stages because scoring was measured at 51% of
+the search's wall time; fusing them would cap the speedup at about half the
+hardware.
+
+Workers are separate processes, not goroutines, so Phase 5 can SIGKILL them
+for real. Jobs are claimed with `FOR UPDATE SKIP LOCKED`, held under a lease,
+and renewed by heartbeat. Every claim bumps a **fencing token** that the
+worker must present to commit, so a worker paused past its lease cannot write
+a result after its job was reassigned. Every worker runs the reaper on its own
+ticker, so there is no single point of failure.
+
+A distributed run produces **byte-identical** `grid.json` and `selection.json`
+to the single-machine run. That holds because the worker calls the same
+`grid.EncodeOne`, `grid.ScoreOne` and `opt.BuildSelection` the local path
+does, rather than reimplementing them.
+
+```bash
+make test-postgres              # 23 queue integration tests against real Postgres
+make run-force WORKERS=8        # ignore the cache; what scaling runs will use
+```
+
 ## Layout
 
 ```
@@ -154,6 +196,8 @@ internal/cache/      content-addressed cache keys for encode and score jobs
 internal/grid/       the encode-and-score search: plan, run, store results
 internal/opt/        hulls, the Lagrangian optimizer, baselines, brute force
 internal/pack/       HLS packaging, including fMP4 timeline placement
+internal/queue/      Postgres job queue: claims, leases, fences, reaper
+internal/sched/      the job DAG and the worker that executes it
 internal/toolver/    exact tool versions, used in cache keys
 scripts/             source fetch
 configs/             default run configuration
@@ -169,8 +213,8 @@ work/                downloaded sources and generated artifacts (gitignored)
 | 1 | shot detection with a frame-exact manifest | done |
 | 2 | encode grid, VMAF scoring, content-addressed cache | done |
 | 3 | convex hull + Lagrangian optimiser, HLS packaging, BD-rate | done |
-| 4 | Postgres job DAG, leases, fencing tokens, retries | next |
-| 5 | chaos testing and invariant checks | |
+| 4 | Postgres job DAG, leases, fencing tokens, retries | done |
+| 5 | chaos testing and invariant checks | next |
 | 6 | benchmarks across content types, full results | |
 
 ## License
