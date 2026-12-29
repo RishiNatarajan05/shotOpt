@@ -96,3 +96,40 @@ create index if not exists jobs_lease_idx
     where state = 'running';
 
 create index if not exists job_deps_depends_on_idx on job_deps (depends_on);
+
+-- An append-only record of every commit the queue accepted.
+--
+-- The fence column on jobs is what *prevents* a second result being written;
+-- this table is what *proves* it did not happen. Phase 5 checks, after every
+-- chaos run, that no job has two accepted completions. Without an audit trail
+-- that invariant could only be argued from the code, and the whole point of
+-- the phase is to stop arguing and start measuring.
+--
+-- Rows are written in the same transaction as the state change they describe,
+-- so the trail cannot disagree with the jobs table.
+create table if not exists job_commits (
+    id        bigserial primary key,
+    job_id    bigint not null references jobs (id) on delete cascade,
+    run_id    text   not null references runs (id) on delete cascade,
+    fence     bigint not null,
+    worker_id text   not null,
+    attempt   int    not null,
+
+    -- done: a result was committed. failed: an attempt was recorded and the
+    -- job went back to ready. dead: the attempt was its last.
+    outcome text not null,
+
+    committed_at timestamptz not null default now(),
+
+    constraint job_commits_outcome_valid check (outcome in ('done', 'failed', 'dead'))
+);
+
+-- The invariant, enforced by the database rather than only checked after the
+-- fact: a job may be completed at most once. A second accepted commit would
+-- have to insert a second 'done' row in the same transaction, and this index
+-- aborts that transaction instead.
+create unique index if not exists job_commits_one_done_per_job
+    on job_commits (job_id)
+    where outcome = 'done';
+
+create index if not exists job_commits_run_idx on job_commits (run_id, job_id);

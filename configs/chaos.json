@@ -1,0 +1,97 @@
+{
+  // Phase 5 chaos configuration.
+  //
+  // This is configs/default.json with two things changed and nothing else:
+  // a shorter source, and a smaller grid. Encoder, preset, VMAF model, scaler
+  // and thread counts are all identical, because the chaos batch is a test of
+  // the queue and not of the encoder, and anything that varied here would make
+  // a failure ambiguous.
+  //
+  // Why smaller at all: twenty chaos runs have to redo real encode work, or a
+  // SIGKILL lands between jobs rather than in the middle of one. On the full
+  // 672-point grid that is roughly thirteen hours and a forty-minute debug
+  // cycle per failure. This config gives runs of a few minutes against exactly
+  // the same code. The full-grid confirmation is a separate, single run; see
+  // DESIGN.md section 10.
+  //
+  // Artifacts go to their own root so a chaos run cannot touch the measured
+  // artifacts of the real study. The two never share a cache.
+
+  "tools": {
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe"
+  },
+
+  "encode": {
+    "encoder": "libsvtav1",
+    "preset": 6,
+    "pix_fmt": "yuv420p",
+    "threads": 4,
+    "gop_extra": "scd=0:keyint=-1:irefresh-type=2"
+  },
+
+  "vmaf": {
+    "model_path": "/opt/homebrew/share/libvmaf/model/vmaf_v0.6.1.json",
+    "threads": 4,
+    "upscale_flags": "flags=bicubic"
+  },
+
+  "grid": {
+    // All four resolution rungs, three CRFs instead of six. Trimming CRFs
+    // rather than resolutions is deliberate: BD-rate's cubic fit needs at
+    // least four ladder rungs, and dropping a resolution would leave the
+    // ladder baseline unbuildable. Twelve points per shot still gives the
+    // optimizer a real choice to make, which matters because invariant 4
+    // compares the selection it produced -- a grid with one point per shot
+    // would make that comparison vacuous.
+    "fractions": [1.0, 0.6666666666666666, 0.5, 0.3333333333333333],
+    "crfs": [26, 38, 50]
+  },
+
+  "ladder": {
+    // Coarser than the default ladder, because the grid it must draw from is
+    // coarser: with three CRFs there is no way to keep equal steps between
+    // four rungs. No BD-rate number from this config is reported anywhere --
+    // the chaos batch only compares selection bytes between runs, and both
+    // sides of that comparison use this same ladder.
+    "rungs": [
+      { "fraction": 1.0, "crf": 26 },
+      { "fraction": 0.6666666666666666, "crf": 38 },
+      { "fraction": 0.5, "crf": 38 },
+      { "fraction": 0.3333333333333333, "crf": 50 }
+    ]
+  },
+
+  "optimize": {
+    "target_vmaf": 93.0,
+    "sweep_vmaf": [85, 88, 90, 93, 95],
+    "bisect_iterations": 80,
+    "tolerance": 0.01
+  },
+
+  "shots": {
+    "min_frames": 24,
+    "max_frames": 240,
+    "window": 15,
+    "ratio": 3.0,
+    "floor": 8.0,
+    "median_floor": 0.5,
+    "score_threshold": 10.0,
+    "suppress_gap": 24
+  },
+
+  "paths": {
+    "work": "work",
+    "sources": "work/sources",
+    "artifacts": "work/chaos"
+  },
+
+  "workers": {
+    // The batch overrides these per run; they are here so that a bare
+    // `shotopt run -config configs/chaos.json` behaves sensibly too.
+    "count": 4,
+    "lease_seconds": 15,
+    "max_retries": 3,
+    "database_url": "postgres://shotopt:shotopt@localhost:5434/shotopt?sslmode=disable"
+  }
+}

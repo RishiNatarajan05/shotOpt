@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -107,7 +108,7 @@ func (q *Queue) Migrate(ctx context.Context) error {
 
 // Reset drops everything. Used by tests and by `shotopt run -fresh`.
 func (q *Queue) Reset(ctx context.Context) error {
-	_, err := q.Pool.Exec(ctx, `drop table if exists job_deps, jobs, runs cascade`)
+	_, err := q.Pool.Exec(ctx, `drop table if exists job_commits, job_deps, jobs, runs cascade`)
 	if err != nil {
 		return fmt.Errorf("reset: %w", err)
 	}
@@ -364,10 +365,30 @@ func (q *Queue) Complete(ctx context.Context, l *Lease, result any) error {
 		return ErrStaleFence
 	}
 
+	if err := recordCommit(ctx, tx, l, "done"); err != nil {
+		return err
+	}
 	if err := promoteDependents(ctx, tx, l.ID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// recordCommit appends to the audit trail, in the caller's transaction.
+//
+// It is deliberately not tolerant of a conflict: the unique index allows one
+// 'done' row per job, so a second accepted completion aborts the transaction
+// here rather than overwriting a result. The fence check above should make
+// that unreachable; this is what turns "should" into "cannot".
+func recordCommit(ctx context.Context, tx pgx.Tx, l *Lease, outcome string) error {
+	_, err := tx.Exec(ctx, `
+		insert into job_commits (job_id, run_id, fence, worker_id, attempt, outcome)
+		values ($1, $2, $3, $4, $5, $6)`,
+		l.ID, l.RunID, l.Fence, l.WorkerID, l.Attempt, outcome)
+	if err != nil {
+		return fmt.Errorf("record %s commit for job %d: %w", outcome, l.ID, err)
+	}
+	return nil
 }
 
 // promoteDependents decrements the waiting count of everything downstream and
@@ -422,6 +443,14 @@ func (q *Queue) Fail(ctx context.Context, l *Lease, cause error, backoff time.Du
 	}
 	if err != nil {
 		return false, fmt.Errorf("fail: %w", err)
+	}
+
+	outcome := "failed"
+	if state == StateDead {
+		outcome = "dead"
+	}
+	if err := recordCommit(ctx, tx, l, outcome); err != nil {
+		return false, err
 	}
 
 	if state == StateDead {
@@ -543,4 +572,52 @@ func Backoff(attempt int, base, cap time.Duration, rnd *rand.Rand) time.Duration
 		d = time.Duration(float64(d) * (0.5 + 0.5*rnd.Float64()))
 	}
 	return d
+}
+
+// IsUnavailable reports whether an error means the queue could not be reached,
+// as opposed to the queue having answered and said no.
+//
+// The distinction decides whether a worker may retry. A connection refused
+// while Postgres restarts is transient and retrying is correct; a constraint
+// violation or a syntax error is the database answering, and retrying it would
+// loop forever on a bug.
+//
+// Postgres answers during its own shutdown and startup with a handful of codes
+// that mean "not now" rather than "not ever", so those count as unavailable
+// too. Anything else that carries a SQLSTATE came from a server that was
+// reachable and is therefore a real answer.
+//
+// Phase 5 added this. Before it, a worker treated an unreachable queue as
+// fatal: an eight-second Postgres outage made every worker exit at its next
+// claim and left the run with no one to finish it. See DESIGN.md D52.
+func IsUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrStaleFence) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "57P01", // admin_shutdown: the server is going down under us
+			"57P02", // crash_shutdown
+			"57P03", // cannot_connect_now: still starting up
+			"08000", // connection_exception
+			"08003", // connection_does_not_exist
+			"08006", // connection_failure
+			"08001", // sqlclient_unable_to_establish_sqlconnection
+			"08004", // sqlserver_rejected_establishment_of_sqlconnection
+			"53300": // too_many_connections
+			return true
+		}
+		// The server was reachable and gave a real answer.
+		return false
+	}
+	// No SQLSTATE: a dial failure, a reset socket, an EOF mid-query. Those
+	// are all the pool failing to reach a server.
+	return true
 }

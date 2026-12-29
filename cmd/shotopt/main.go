@@ -73,6 +73,10 @@ func main() {
 		err = cmdWorker(ctx, os.Args[2:])
 	case "status":
 		err = cmdStatus(ctx, os.Args[2:])
+	case "chaos":
+		err = cmdChaos(ctx, os.Args[2:])
+	case "chaos-baseline":
+		err = cmdChaosBaseline(ctx, os.Args[2:])
 	case "version":
 		fmt.Printf("shotopt %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -105,6 +109,8 @@ commands:
   run       enqueue the job DAG and run it on a pool of worker processes
   worker    claim and execute jobs from the queue until the run finishes
   status    show live progress of the current run
+  chaos-baseline  do a clean run and keep its selection as the chaos baseline
+  chaos     kill, pause and restart things mid-run, then check the invariants
   sample    encode a short clip with SVT-AV1 and print its measured VMAF
   version   print version
 

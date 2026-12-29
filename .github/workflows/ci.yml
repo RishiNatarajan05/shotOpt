@@ -61,7 +61,7 @@ jobs:
         run: |
           python3 -m py_compile \
             python/detect_shots.py python/contact_sheet.py python/plot_rq.py \
-            python/bdrate.py
+            python/bdrate.py python/chaos_report.py
 
   shell:
     name: shell script syntax
@@ -88,3 +88,9 @@ jobs:
       # would otherwise only surface on a machine with ffmpeg installed.
       - name: load configs/default.json
         run: go run ./cmd/shotopt config -config configs/default.json
+      # The chaos config drives Phase 5's twenty seeded runs. It is checked
+      # here too because its grid and ladder are trimmed, and a trim that left
+      # BD-rate's cubic fit without enough points would only surface at the
+      # moment the batch tried to run.
+      - name: load configs/chaos.json
+        run: go run ./cmd/shotopt config -config configs/chaos.json

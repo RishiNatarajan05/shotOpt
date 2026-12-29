@@ -898,6 +898,346 @@ Letting it vary would mean a 1-worker run and an 8-worker run were using
 different amounts of CPU per job, and the speedup curve would be measuring two
 things at once. Phase 6 reports the fixed value alongside the numbers.
 
+### D51. An append-only commit log, with the one-result rule in an index
+
+Phase 5 must check that "each job has at most one committed result". The jobs
+table cannot answer that: it holds only the latest result, so a second commit
+that overwrote the first would leave no trace at all. `job_commits` is an
+append-only row per accepted commit, written in the same transaction as the
+state change it describes, so the log can never disagree with the table.
+
+A partial unique index, `job_commits (job_id) where outcome = 'done'`, then
+moves the rule from something the code promises to something the database
+enforces. The fence check in `Complete` is still the mechanism that prevents a
+second commit; the index is what happens if that mechanism ever has a bug. A
+second accepted completion would abort its own transaction instead of silently
+replacing a result.
+
+`outcome = 'failed'` rows are deliberately not covered by the index: a job may
+fail, retry and then succeed, and that sequence must stay legal.
+
+Cost: one insert per job state change, on a table with no reads on the hot
+path. Measured: no change in batch wall time that is distinguishable from
+run-to-run variance.
+
+### D52. A worker waits out an unreachable queue instead of exiting
+
+**This was a real bug, found by the Postgres-restart fault.**
+
+Before Phase 5, every queue call in the worker treated any error as fatal. The
+first chaos run with an eight-second Postgres outage ended like this:
+
+```
+shotopt: claim: claim: failed to connect to `user=shotopt database=shotopt`:
+	127.0.0.1:5434 (localhost): dial error: dial tcp 127.0.0.1:5434: connect: connection refused
+FAIL  every_job_terminal   134 jobs never reached a terminal state
+FAIL  selections_match_clean_run   chaos run selection: no such file or directory
+```
+
+All four workers exited at their next claim. 134 jobs sat in `ready` with
+nobody to take them, and the run produced no selection at all. Every invariant
+the queue satisfies is worthless if the thing that reads the queue dies
+whenever the database blinks.
+
+The fix needs a distinction the code did not have: between the queue being
+unreachable and the queue answering "no". `queue.IsUnavailable` draws it from
+the error. A `pgconn.PgError` means a server was reachable and gave a real
+answer, so it is final -- except for the handful of SQLSTATEs Postgres uses
+during its own shutdown and startup (`57P01`, `57P03`, `08006` and
+neighbours), which mean "not now". No SQLSTATE at all means the pool never got
+to a server: a dial failure, a reset socket, an EOF mid-query. Those are
+retryable.
+
+An unrecognised error is treated as retryable. That default is deliberate: the
+cost of waiting out something that was not an outage is a bounded delay, and
+the cost of exiting on something that was is a run with no workers left.
+
+Four call sites changed:
+
+| Call | Before | After |
+|---|---|---|
+| `Claim` | exit | retry within the grace window |
+| `CountsByState` | exit | retry within the grace window |
+| `Heartbeat` | treat as a lost lease, discard the work | keep working while the lease has time left |
+| `Complete` / `Fail` | exit, losing a finished encode | retry |
+
+The heartbeat change matters more than it looks. Treating an unreachable
+database as a lost lease was *safe* -- the fence would have refused the commit
+anyway -- but it threw away every in-flight encode on every outage. The lease
+in the table is still valid until it expires, and the reaper cannot take it
+while it cannot reach the table either, so waiting is both safe and free.
+Once `time.Now()` passes the lease's last known expiry the worker does give
+up, because by then the lease really has expired.
+
+The grace window is bounded (two minutes) rather than infinite, so a database
+that is genuinely gone still ends the run instead of leaving workers spinning.
+Retries use the queue's own capped exponential backoff with jitter, which is
+not decoration: an outage fails every worker at the same instant, and
+un-jittered retries would all return together and stampede the recovering
+server.
+
+`Stats.QueueOutages` and `QueueWaitSeconds` count what was ridden out, so a run
+that survived an outage says so rather than looking identical to one that
+never saw it.
+
+### D53. Chaos runs on a smaller clip and grid, confirmed once on the full one
+
+A chaos run has to redo real encode work. With the cache warm, a job finishes
+in milliseconds and a SIGKILL lands between jobs rather than inside one, so
+every run would pass without testing anything. Every chaos run therefore uses
+`-force`.
+
+That makes the workload the binding constraint. The full 672-point grid takes
+about 40 minutes forced, so twenty runs would be roughly thirteen hours, with a
+40-minute debug cycle for every failed invariant. `configs/chaos.json` and a
+20-second clip give 177 jobs and runs of about 150 seconds instead.
+
+What is identical: encoder, preset, SVT parameters, VMAF model, scaler, thread
+counts, the queue, the scheduler, the worker, and all four invariant checks.
+What differs: four CRFs fewer and a shorter source. The chaos config writes to
+its own artifact root, so it shares no cache with the study's runs.
+
+CRFs were trimmed rather than resolutions because BD-rate's cubic fit needs at
+least four ladder rungs, and dropping a resolution would leave the ladder
+baseline unbuildable. No BD-rate number from this config is reported anywhere;
+the batch compares selection bytes, and both sides of that comparison use the
+same ladder.
+
+What this does **not** establish is anything about scale. The fault-tolerance
+claim is confirmed once on the full grid afterwards, reported separately in
+section 10, and the distinction is kept in the README rather than glossed.
+
+### D54. Faults come from a seed, and are held back past the first lease
+
+A seed fixes the whole schedule to the millisecond: which worker is hit, with
+what, and when. That is what makes "20 seeded runs pass" a claim someone else
+can check, and what makes a failure reproducible with `-runs 1 -seed N` rather
+than by waiting for it to happen again.
+
+Three rules constrain the draw, and each exists because breaking it produces a
+run that proves nothing:
+
+1. **At least one worker is never killed.** Otherwise nothing is left to
+   recover the work and the run hangs by construction, which would be reported
+   as a broken invariant rather than as a plan that could not succeed.
+2. **No fault lands inside the first lease period.** A worker killed before it
+   has claimed anything is a test of starting with fewer workers. A worker
+   frozen before it holds a lease gives the fence nothing to refuse. A database
+   restarted before any query is in flight tests the connection pool's
+   reconnect and nothing else -- the first version of the batch did exactly
+   that, firing a restart at t=1.2s, and passed while proving nothing.
+3. **A pause outlasts the lease.** A pause shorter than the lease is survived by
+   the heartbeat, and the stale-commit path is never reached.
+
+Worker 1 is as eligible as any other. The Phase 4 bug was a reaper living in
+one designated worker, and a generator that quietly spared the first worker
+would have hidden it. `TestWorkerOneIsEligibleToBeKilled` pins that.
+
+A database outage holds the container down rather than restarting it. A plain
+`docker compose restart` of `postgres:17-alpine` completes in about 0.8 seconds
+on this machine, which is short enough that workers spend the whole outage
+inside ffmpeg and no query ever fails. Measured: two such restarts in one run
+produced zero failed attempts and zero ridden-out outages. Holding it down for
+longer than one reap interval guarantees that heartbeats, reaps and claims all
+hit a closed socket.
+
+### D55. Recovery is timed against the fence, not the worker id
+
+Recovery time is measured by sampling the leases a worker holds immediately
+before it is killed, then polling until none of them is still held *at the
+fence it was sampled at*.
+
+Keying on the fence rather than on the worker id matters because a job can be
+reclaimed by the same worker id -- a restarted worker reuses it. Keying on the
+id would then miss the reclaim and keep waiting. Keying on the fence counts a
+job as recovered once it has moved on, whatever it moved to: reaped back to
+ready, claimed by someone else, finished, or dead.
+
+Polling rather than listening is also deliberate. It reports the recovery the
+system actually delivers, including the reaper's own tick, instead of the
+instant a row changed. The 100 ms sampling interval is the measurement's
+resolution and is reported with the numbers.
+
+Only kills that caught the victim holding at least one lease count as samples.
+A kill that landed between jobs returns to a clean queue instantly; including
+those would drag the distribution toward zero while measuring nothing but
+timing luck. The report states how many of each occurred.
+
+A kill whose recovery timed out is excluded from the distribution too -- but
+its run then fails the terminal-state invariant, so it is reported as a
+failure rather than quietly dropped.
+
+**The bound is per sample, not per batch.** The first version printed one
+window for the whole batch -- lease minus heartbeat to lease plus reap -- and
+measurement immediately contradicted it in both directions:
+
+| Observed | Why the batch-wide window was wrong |
+|---|---|
+| 6.2 s against a 15 s lease | The worker could not heartbeat through a database outage, so it died holding a lease that was nearly expired. It was reaped almost at once. |
+| 23.8 s against a 15 s lease | The worker was killed with 11.8 s of lease left; Postgres then went down for 8.8 s across the moment that lease expired. The reaper is a query, so nothing could be reclaimed until the database came back. |
+
+Both are the system behaving correctly, and a fixed window reports both as
+violations. Each sample therefore carries what bounds it: the lease it had
+left when its holder died, and how much of its recovery window the database
+was unreachable for. The bound is
+
+    max(0, lease left)  <=  recovery  <=  max(0, lease left) + reap + outage overlap
+
+The clamp at zero matters at both ends. A lease that had already expired is
+reaped at the reaper's next tick, so the wait is between nothing and one
+interval -- without the clamp the upper bound went negative and every such
+sample was reported as out of bounds.
+
+This is why the measurement is reported against a derived bound rather than a
+remembered one. The two surprises above were found by checking, not by
+reasoning.
+
+### D56. Leaked temp files are counted, not failed
+
+Every artifact write is a hidden `.tmp-` sibling followed by `rename(2)`. A
+worker SIGKILLed between the two leaves the temp file behind.
+
+That is garbage, not corruption, and the invariant check says so: nothing in
+the system reads a path beginning with `.tmp-`, so a leaked temp cannot be
+served to anything. Failing the run for it would make every chaos run fail for
+a reason that is by design, and the one thing worse than a missing check is a
+check that always fires.
+
+The count is reported, because silently ignoring the files would be the other
+failure mode. What *is* checked as corruption: a record that does not parse, a
+record whose fields contradict each other, a record filed under a score key
+that is not its own, a record pointing at a missing encode, and an encode whose
+size on disk disagrees with the byte count its record claims. The last is
+precisely what a torn write would produce if the rename discipline were not
+there.
+
+### D57. A kill takes the whole process group
+
+Workers are started with `Setpgid`, and a kill signals the group. A SIGKILL
+therefore reaches the worker and the ffmpeg it is running.
+
+This models the fault that matters -- a machine or a container going away --
+rather than a parent dying while its child keeps burning four cores. It is also
+a measurement decision: orphaned ffmpeg processes would steal CPU from every
+later run in the batch and make the wall times incomparable.
+
+The pause fault does not have this property in the same way. SIGSTOP reaches
+the group, so the ffmpeg freezes too, which is what makes the lease expire
+while real work is suspended.
+
+### D58. Invariant 4 is a byte comparison, not a tolerance
+
+`selection.json` carries no timestamps and no wall times -- a Phase 3 decision
+(D31) -- so two runs that made the same decisions produce identical bytes.
+Invariant 4 compares sha256, not VMAF values within an epsilon.
+
+A tolerance would hide exactly the bug worth finding. If a stale worker's
+result were ever committed, the selection would differ in one shot's chosen CRF
+and the bitrate would move by a fraction of a percent, which any sensible
+tolerance would absorb. The byte comparison makes that a failure.
+
+The previous run's `selection.json` is deleted before each chaos run, so a run
+that never got far enough to write one fails invariant 4 rather than passing it
+against a stale file.
+
+### D59. The fault injector does not depend on the database
+
+**This was a bug in the harness, and it is worth recording because it made the
+test weaker while the report said it was stronger.**
+
+A kill fault sampled the victim's leases first, so the recovery could be
+timed, and returned early if that query failed. The query is a query, so a
+kill scheduled inside a database outage found it unreachable and returned --
+without killing the worker. The run then reported four faults fired while only
+three had happened:
+
+```
+  plan      39.2s kill w4
+    37.2s stopping postgres for 8.0s
+    40.9s SIGSTOP w2 ...
+    46.0s postgres accepting connections again after 8.88s
+```
+
+No SIGKILL for w4 anywhere, and `faults: 4 fired`.
+
+The sampling is now best-effort and the signal is sent regardless. A fault
+whose measurement could not be taken is recorded with `sample_error` and
+contributes no recovery sample, but it still happened and the invariants are
+still checked against it. An injector that cannot inject while the database is
+down is useless at exactly the moment the test is hardest.
+
+The general rule this is an instance of: **the thing doing the breaking must
+not share a dependency with the thing being broken.** The driver still reads
+the queue to time recovery and to check invariants afterwards, and both of
+those are allowed to fail; only the injection itself must not.
+
+### D60. Faults fire on independent timers
+
+Faults are scheduled independently, so they fire independently: one goroutine
+and one timer each, rather than one loop that sleeps to each in turn.
+
+The sequential version was wrong in a way that was easy to miss, because the
+log looked right. A database outage holds the container down for eight
+seconds, and while the loop was blocked there every later fault waited. A kill
+drawn for 39 s actually landed at 46 s -- and the log printed the *planned*
+time, so it read as though it had fired on schedule.
+
+Two changes came out of that. Faults each get a goroutine, and every log line
+reports elapsed time measured from the start of the run rather than the time
+the plan asked for. `FaultOutcome.FiredAt` records the same thing, so the
+report can be checked against the plan instead of restating it.
+
+The fault log is mutex-guarded as a consequence: several goroutines write to a
+writer the caller chose, and an unsynchronised writer would be a data race.
+
+### D61. A timed-out run is not a result, and must prove it was not a stall
+
+The harness stops a run at a deadline so a hang cannot block the batch
+forever. The first full-grid attempt then failed like this:
+
+```
+  FAIL    every_job_terminal           211 jobs never reached a terminal state
+  FAIL    selections_match_clean_run   chaos run selection: no such file or directory
+  wall 1800.0s
+```
+
+`1800.0` is exactly the 30-minute default. The deadline was not reachable from
+the command line, the full grid forced with two of four workers killed needs
+longer than that, and the harness killed the remaining workers itself -- `w3`
+and `w4` exited with `signal: killed` while the plan had only killed `w1` and
+`w2`. 1163 of 1374 jobs had committed, and the rest were left `pending` and
+`ready` because nothing was alive to take them.
+
+Two things were wrong, and the second is the interesting one.
+
+**The deadline is now a flag.** `-deadline` defaults to 1800 s, which suits the
+small chaos config, and the full-grid run passes 7200.
+
+**A timed-out run is reported as not-a-result, but is not excused.** The
+temptation is to treat a timeout as a harness problem and move on. That cannot
+be right, because a genuine hang -- the exact failure this phase exists to
+catch -- also reaches the deadline and also leaves jobs unfinished. The two are
+indistinguishable from the final state alone.
+
+So the driver samples the terminal-job count every 5 seconds, and
+`Result.Advanced(window)` reports how many jobs finished in the run's last
+window. On a timeout:
+
+| Jobs finished in the last 60 s | Reading |
+|---|---|
+| more than zero | the workload outran the deadline; raise it and rerun |
+| zero | the run stalled, which is a real failure |
+| too few samples to say | reported as "no verdict", not as zero -- "no evidence" and "no progress" are different answers |
+
+The console says which before printing the verdicts, so they are not read as
+something the queue did.
+
+This is the fourth defect of the phase that was in the harness rather than the
+system (with D59, D60, and the duration-unit mix-up in D51). They are recorded
+with the same weight as the one real bug on purpose: a test rig that reports a
+failure it caused itself costs exactly as much debugging time as a real one,
+and a rig that reports success it did not earn costs far more.
+
 ## 5. Phase 0 measurements
 
 All figures below come from commands in this repo, on the machine described.
@@ -1292,7 +1632,253 @@ every worker reaps, on its own ticker -- and the rerun above is after it.
 No throughput or speedup numbers are reported here. Measuring scaling needs
 `-force` runs at 1, 2, 4 and 8 workers with repetitions, which is Phase 6.
 
-## 10. Phase status
+## 10. Phase 5 measurements
+
+Machine and toolchain as section 5. Every number below comes from
+`work/chaos/chaos-report.json`, written by the command in the header, and can
+be re-derived from it with `make chaos-report`.
+
+```
+make chaos-all
+# or, to reproduce the batch alone against an existing baseline:
+make chaos CHAOS_RUNS=20 CHAOS_SEED=1
+```
+
+### Setup
+
+| | |
+|---|---|
+| source | `work/sources/chaos_f0+480.mkv`, 1920x800, 24 fps, 480 frames (20 s) |
+| shots | 7, covering all 480 frames |
+| grid | 4 fractions x 3 CRFs = 12 points per shot |
+| DAG | **177 jobs**: 7 extract, 84 encode, 84 score, 1 optimize, 1 package |
+| workers | 4 processes per run, `encode.threads` 4, lease 15 s, reaped every 3.75 s, heartbeat every 5 s |
+| cache | every run forced, so all 84 grid points are recomputed each time |
+| baseline | one clean run with no faults; its `selection.json` is what every chaos run must reproduce |
+
+### The batch
+
+```
+runs      : 20 passed, 0 failed
+faults    : 80 fired, 37 kills caught a worker mid-job
+batch wall: 3018.6 s
+```
+
+| | |
+|---|---|
+| seeds | 1 to 20 |
+| run wall | min 139.0 s, median 150.3 s, max 165.3 s |
+| worker processes started | 80 (20 runs x 4) |
+| worker exits | 40 killed by the plan, 40 exited 0, **0 crashed or gave up** |
+| runs that hit the deadline | 0 |
+
+### Invariants
+
+| Invariant | Result |
+|---|---|
+| every job reaches a terminal state | **20/20** |
+| each job has at most one committed result | **20/20** |
+| no artifact is corrupt | **20/20** |
+| final selections match a clean run | **20/20** |
+
+Across the whole batch: **3540 jobs enqueued, 3540 accepted completions, 0
+failed, 0 dead.** 3540 is exactly 20 x 177, so no job was left behind and none
+committed twice. Invariant 3 checked 84 records and 84 encodes per run and
+found **0 leaked temp files**, which is more than expected -- a worker killed
+between writing a temp file and renaming it should sometimes leave one, and
+across 40 kills none did.
+
+**"0 failed" does not mean nothing went wrong.** It means nothing *reported* a
+failure, and that is a different claim worth spelling out:
+
+- A reaped lease is not a worker-reported failure. The reaper returns the job
+  to `ready` and bumps the fence; no worker wrote an audit row, because no
+  worker was alive to write one.
+- A refused stale commit writes nothing at all. The worker discovers at its
+  heartbeat that it has lost the lease, discards its finished work, and never
+  reaches `Complete`.
+
+So the audit trail reads as a perfectly clean run, while 40 workers were
+SIGKILLed and 20 stale commits were refused. The evidence that the faults
+landed is elsewhere, and is reported alongside:
+
+| Evidence | Count | What it proves |
+|---|---|---|
+| kills that caught a worker mid-job | 37 of 40 | the SIGKILLs hit work in progress, not idle gaps |
+| stale commits refused by the fence | **20** (one per run) | the pause fault reached the stale-commit path every single run, and the fence held |
+| queue outages ridden out by a worker | **45** | workers survived the Postgres outage instead of exiting -- see D52 |
+
+The three kills that caught an idle worker are reported, not discarded. They
+contribute no recovery sample, because a kill that caught nothing measures
+timing luck rather than recovery.
+
+### Recovery time
+
+37 samples, one per kill that caught the victim holding at least one lease.
+Sampled every 100 ms, so each figure carries that much quantisation.
+
+| | |
+|---|---|
+| n | 37 |
+| min | 8.60 s |
+| p50 | **15.70 s** |
+| p90 | 18.10 s |
+| p99 | 29.10 s |
+| max | 29.10 s |
+| mean | 15.98 s (sd 3.25) |
+
+```
+  histogram, 1 s buckets
+     8- 9s  #                              1
+    11-12s  ##                             2
+    13-14s  ###                            3
+    14-15s  ########                       8
+    15-16s  #######                        7
+    16-17s  ######                         6
+    17-18s  ####                           4
+    18-19s  ####                           4
+    23-24s  #                              1
+    29-30s  #                              1
+```
+
+The bulk sits between 13 and 19 seconds, which is where a 15 s lease reaped
+every 3.75 s should put it. The tail is not noise, and neither end is:
+
+- **8.60 s, below a full lease.** The worker could not heartbeat through a
+  database outage, so it died holding a lease that was already nearly expired.
+  Lease left at the kill ranged 5.36 s to 14.98 s across the batch, not 15 s
+  flat, and that is why.
+- **23.80 s and 29.10 s, above lease plus reap.** An outage sat across the
+  moment the lease expired. The reaper is a query; nothing can be reclaimed
+  while Postgres is down. 9 of the 37 samples overlapped an outage, 79.62 s in
+  total.
+
+Every sample is therefore checked against its own bound rather than one window
+for the batch:
+
+    max(0, lease left)  <=  recovery  <=  max(0, lease left) + reap + outage + (reap if outage else 0)
+
+**All 37 fall inside it.** That statement is worth less than it looks without
+the next paragraph, because the bound was wrong twice before it was right, and
+both corrections came from measurement rather than from thinking harder.
+
+| Version of the bound | What contradicted it |
+|---|---|
+| `lease - heartbeat` to `lease + reap`, one window for the batch | 6.2 s against a 15 s lease: a worker that could not heartbeat died holding a nearly expired lease |
+| per sample, `lease left + reap`, clamped at zero | 23.8 s: an 8.8 s outage sat across the lease expiry, and the reaper could not run |
+| per sample, plus the outage | **29.10 s (seed 11)**: the lease expired 3.1 s before the outage began, less than one 3.75 s tick, so no tick had yet had the chance to notice; only the first tick after the database returned could do the work |
+
+The last term -- one more reap interval when an outage is involved -- is the
+reaper's ticker resuming, and it is granted once rather than per failed tick.
+`TestADatabaseOutageWidensTheRecoveryBound` pins both directions, including
+that an outage does not become a blank cheque.
+
+### What was fixed because of this phase
+
+| | Found by | Recorded as |
+|---|---|---|
+| A worker exited on any queue error, so an 8 s Postgres outage left 134 jobs stranded with no workers | the first database-outage fault | D52 |
+| The fault injector read the victim's leases before killing it and gave up if that query failed, so a kill inside an outage killed nothing while the report counted it as fired | seed 2, inspecting why a SIGKILL had no log line | D59 |
+| Faults fired from one loop, so a blocking fault delayed every later one and the log printed scheduled rather than actual times | seed 2, a kill logged at 39.2 s that landed at 46 s | D60 |
+| `lease_ms` was written with `.Milliseconds()` while every other duration field was a raw `time.Duration`, so the Python summary read the lease as 0 and declared every sample out of bounds | running the summary on a real report | D51 note, pinned by `DurationUnitsTest` |
+
+The first is a bug in the system. The rest are bugs in the harness, and they
+are listed with the same weight on purpose: a harness that silently fails to
+inject a fault is worse than no harness, because it reports success.
+
+### Full-grid confirmation
+
+The batch above runs on a 20-second clip and a 12-point grid (D53). To check
+that the result is not an artifact of the smaller workload, one chaos run was
+done on the study's own configuration: the 2-minute clip, the 24-point grid,
+and the full 1374-job DAG, forced.
+
+**The first attempt did not produce a result.** It reached the harness's
+30-minute deadline with 1163 of 1374 jobs committed, and the harness killed the
+surviving workers itself. The two invariants it failed were caused by that, not
+by the system. D61 records the fix -- a configurable deadline, and progress
+sampling so a slow run can be told from a stalled one -- and the rerun below
+uses a deadline that fits the workload.
+
+That attempt still said something, and it is worth keeping rather than
+discarding as a failed run:
+
+| | |
+|---|---|
+| jobs committed before the deadline | 1163 of 1374, **0 dead** |
+| at most one result per job | **ok** over 1163 commits |
+| no corrupt artifact | **ok** over 672 records and 672 encodes |
+| stale commits refused | 4 |
+| queue outages ridden out | 3 |
+| leaked temp files | **4** |
+
+The leaked temp files are the first the project has seen, and they are the
+expected behaviour rather than a defect: a worker SIGKILLed between creating
+its temp file and renaming it leaves the temp behind, and nothing reads a
+`.tmp-` path (D56). They are recorded because 40 kills in the small batch had
+produced none, leaving it unproven that the check could see one at all.
+
+Four workers were SIGKILLed in that run -- `w1` and `w2` by the plan, `w3` and
+`w4` by the harness's own deadline cleanup, the latter two while holding
+leases on long encodes. Four temps were left. Which kill produced which temp
+is not recorded, so the match in count is not evidence of a one-to-one
+relationship; what it does show is that a kill landing inside a write leaves
+exactly the artefact the atomic-rename discipline predicts. The rerun below
+killed two workers, neither mid-write, and leaked none.
+
+### The confirmation run
+
+```
+shotopt chaos -config configs/default.json -runs 1 -seed 1   -workers 4 -lease 20 -kills 2 -pauses 1 -db-restarts 1 -db-down 10   -window 900 -deadline 7200
+```
+
+```
+    93.9s SIGKILL w1, holding 1 lease(s) with 19.9s left
+    93.9s w1 recovered in 21.20s
+   257.2s stopping postgres for 10.0s
+   268.1s postgres accepting connections again after 10.89s
+   269.8s SIGSTOP w3 for 36.1s (lease is 20.0s), holding 1 lease(s)
+   305.9s SIGCONT w3; its lease expired while it was frozen
+   867.3s SIGKILL w2, holding 1 lease(s) with 15.8s left
+   867.3s w2 recovered in 17.80s
+  ok      every_job_terminal           no job left pending, ready or running
+  ok      at_most_one_result_per_job   the commit trail holds one accepted completion per job
+  ok      no_corrupt_artifact          672 records parse and agree with 672 encodes on disk
+  ok      selections_match_clean_run   selection.json is byte-identical to the clean run (sha256 2d1e7306ade0)
+  wall 1541.6s, recovery 21.20s, 17.80s, 1 stale commits refused, 3 queue outages ridden out
+```
+
+| | |
+|---|---|
+| DAG | **1374 jobs**: 28 extract, 672 encode, 672 score, 1 optimize, 1 package |
+| grid | 4 fractions x 6 CRFs = 24 points per shot, over 28 shots, all forced |
+| final states | **done 1374**, 0 pending, 0 ready, 0 running, **0 dead** |
+| commit trail | **1374 accepted completions**, 0 failed, 0 dead |
+| worker exits | `w1`, `w2` killed by the plan; `w3`, `w4` exited 0 |
+| leaked temp files | 0 |
+| wall | 1541.6 s with 2 of 4 workers killed |
+| all four invariants | **pass** |
+
+`selection.json` is byte-identical to the baseline, and that baseline is the
+artifact Phase 3 produced on one machine and four Phase 4 distributed runs
+reproduced. So the chain is: single machine, distributed, and now distributed
+while two workers are killed, Postgres is taken away for eleven seconds, and a
+third worker is frozen past its lease -- all producing the same bytes.
+
+Recoveries of 21.20 s and 17.80 s against a 20 s lease reaped every 5 s, with
+19.9 s and 15.8 s of lease left respectively. Both inside their bounds.
+
+**One number here should not be compared with the timed-out attempt.** That run
+committed 1163 jobs in 1800 s; this one committed 1374 in 1541.6 s, around 38%
+faster per job. The runs are not comparable, because the machine was not quiet
+during the first: this session was compiling and running the test suite
+repeatedly while it ran. That is not proven retrospectively -- no CPU
+measurement was taken at the time -- which is itself the point. It costs
+nothing here, because Phase 5 is about correctness and both runs agree on
+every invariant they reached. It would invalidate a throughput measurement
+completely, and Phase 6 is a throughput measurement.
+
+## 11. Phase status
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -1300,11 +1886,11 @@ No throughput or speedup numbers are reported here. Measuring scaling needs
 | 1 | shot detection with a frame-exact manifest | complete |
 | 2 | encode grid, VMAF scoring, content-addressed cache | complete |
 | 3 | convex hull, Lagrangian optimiser, HLS packaging, BD-rate | complete |
-| 4 | Postgres job DAG, leases, fencing, retries | not started |
-| 5 | chaos testing and invariant checks | not started |
+| 4 | Postgres job DAG, leases, fencing, retries | complete |
+| 5 | chaos testing and invariant checks | complete |
 | 6 | benchmarks across content types, README | not started |
 
-## 11. Known limitations (carried forward, not hidden)
+## 12. Known limitations (carried forward, not hidden)
 
 - VMAF is one metric and a model; it does not capture banding or temporal
   artifacts well. Results are stated as VMAF results, not as "quality" results.
@@ -1339,12 +1925,13 @@ No throughput or speedup numbers are reported here. Measuring scaling needs
 - BD-rate against the fixed ladder depends on which CRF was assigned to which
   rung (D29). That choice was made blind, but a different blind choice would
   give a different number.
-- Recovery from a killed worker is bounded by the lease plus the reap interval
-  (18 s at the settings above), because a dead worker is detected only by its
-  lease expiring. A worker that shuts down cleanly could release its job
-  immediately; none does yet.
-- The SIGKILL demonstration in section 9 is one manual run, not a distribution.
-  Phase 5 replaces it with seeded chaos runs and reports recovery times.
+- Recovery from a killed worker is detected only by its lease expiring, so it
+  is bounded below by whatever was left of that lease. Measured over 37 kills:
+  median 15.7 s at a 15 s lease (section 10). A worker that shut down cleanly
+  could release its job immediately; none does yet, so a planned shutdown costs
+  the same as a crash.
+- The SIGKILL demonstration in section 9 is one manual run. Phase 5 replaces it
+  with seeded chaos runs and a measured recovery distribution (section 10).
 - A score job may run on a worker that did not produce its encode. On one
   machine every worker shares the disk, so this costs nothing. On real
   separate machines the encode would have to move, and the storage interface
@@ -1354,3 +1941,32 @@ No throughput or speedup numbers are reported here. Measuring scaling needs
 - Only one source is measured so far. Every Phase 3 figure is for one
   two-minute animated clip; Phase 6 adds live action and high motion, and the
   numbers may not survive the change of content.
+- The chaos batch runs on a 20-second clip and a 12-point grid, not the study's
+  2-minute clip and 24-point grid (D53). The code under test is identical, but
+  the batch says nothing about behaviour at scale; that rests on the single
+  full-grid confirmation run in section 10.
+- Fault coverage is three fault kinds: process death, a process frozen past its
+  lease, and the database going away. Not covered: a disk filling up, a
+  corrupted artifact already on disk, clock skew between workers, a partitioned
+  network where Postgres is reachable from one worker and not another, or a
+  worker that is slow rather than dead for reasons other than SIGSTOP.
+- Invariant 3 checks that a record parses, is self-consistent, is filed under
+  its own key, and agrees in size with its encode. It does not decode the
+  encode to verify the bitstream. A file that is the right length but
+  internally corrupt would pass, and only the atomic-rename discipline argues
+  that cannot happen.
+- The chaos driver and the workers run on one machine, so a "killed worker" is
+  a killed process. A killed *machine* would also take its local artifacts
+  with it, which the local-disk storage implementation does not model.
+- `QueueGrace` is two minutes. An outage longer than that still ends the run.
+  Nothing has measured where the useful ceiling is; the value was chosen to be
+  comfortably longer than any outage the batch injects, not derived.
+- Recovery is sampled every 100 ms, so each measurement carries that much
+  quantisation. At recoveries of 10 to 18 seconds that is under 1%, but the
+  figures are not more precise than the sampling.
+- Benchmarks must run on a quiet machine. The timed-out full-grid attempt and
+  its rerun differ by about 38% in throughput per job, most likely because
+  this session was compiling and running tests during the first (section 10).
+  No CPU measurement was taken at the time, so that is an explanation rather
+  than a finding -- and Phase 6 must record load alongside every timing, not
+  reconstruct it afterwards.

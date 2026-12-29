@@ -62,6 +62,18 @@ type Worker struct {
 	// or a dead worker's job sits idle for most of the interval.
 	ReapEvery time.Duration
 
+	// QueueGrace is how long a worker keeps retrying an unreachable queue
+	// before it gives up and exits.
+	//
+	// Phase 5 added this. Before it, any error from a queue call was fatal,
+	// so an eight-second Postgres outage made all four workers exit at their
+	// next claim and left 134 jobs 'ready' with nobody to take them. Every
+	// invariant about the queue is worthless if the thing that reads it dies
+	// whenever the database blinks. The grace is bounded rather than infinite
+	// so that a database that is genuinely gone still ends the run instead of
+	// leaving workers spinning forever.
+	QueueGrace time.Duration
+
 	Log io.Writer
 	Rnd *rand.Rand
 
@@ -77,6 +89,13 @@ type Stats struct {
 	Failed    int
 	Stale     int
 	Idle      int
+
+	// QueueOutages counts how many times this worker found the queue
+	// unreachable and waited it out, and QueueWaitSeconds how long it spent
+	// waiting. Both are reported so a run that rode out an outage says so
+	// rather than looking indistinguishable from one that never saw it.
+	QueueOutages     int
+	QueueWaitSeconds float64
 
 	ByKind  map[string]int
 	Seconds map[string]float64
@@ -120,6 +139,9 @@ func (w *Worker) Run(ctx context.Context) (Stats, error) {
 	if w.ReapEvery <= 0 {
 		w.ReapEvery = w.Lease / 4
 	}
+	if w.QueueGrace <= 0 {
+		w.QueueGrace = 2 * time.Minute
+	}
 
 	// The reaper runs on its own ticker, not in the claim loop.
 	//
@@ -138,7 +160,13 @@ func (w *Worker) Run(ctx context.Context) (Stats, error) {
 		if err := ctx.Err(); err != nil {
 			return st, nil
 		}
-		lease, ok, err := w.Q.Claim(ctx, w.RunID, w.ID, w.Kinds, w.Lease)
+		var lease *queue.Lease
+		var ok bool
+		err := w.retrying(ctx, "claim", &st, func(ctx context.Context) error {
+			var err error
+			lease, ok, err = w.Q.Claim(ctx, w.RunID, w.ID, w.Kinds, w.Lease)
+			return err
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return st, nil
@@ -147,8 +175,16 @@ func (w *Worker) Run(ctx context.Context) (Stats, error) {
 		}
 		if !ok {
 			st.Idle++
-			done, err := w.runFinished(ctx)
+			var done bool
+			err := w.retrying(ctx, "count states", &st, func(ctx context.Context) error {
+				var err error
+				done, err = w.runFinished(ctx)
+				return err
+			})
 			if err != nil {
+				if ctx.Err() != nil {
+					return st, nil
+				}
 				return st, err
 			}
 			if done {
@@ -164,7 +200,7 @@ func (w *Worker) Run(ctx context.Context) (Stats, error) {
 
 		st.Claimed++
 		start := time.Now()
-		err = w.execute(ctx, lease)
+		err = w.execute(ctx, lease, &st)
 		elapsed := time.Since(start).Seconds()
 		st.ByKind[lease.Kind]++
 		st.Seconds[lease.Kind] += elapsed
@@ -185,6 +221,52 @@ func (w *Worker) Run(ctx context.Context) (Stats, error) {
 	}
 }
 
+// retrying runs a queue call, waiting out an unreachable queue.
+//
+// It retries only while queue.IsUnavailable says the database could not be
+// reached. An error the database itself returned -- a constraint violation, a
+// stale fence -- comes straight back, because retrying an answer would loop on
+// a bug rather than ride out an outage.
+//
+// The grace window is measured from the first failure and reset by any
+// success, so a worker tolerates any number of brief outages but still exits
+// if the database is gone for good. Backoff is the queue's own capped
+// exponential with jitter, which matters because an outage fails every worker
+// at the same instant and un-jittered retries would all return together.
+func (w *Worker) retrying(ctx context.Context, what string, st *Stats, fn func(context.Context) error) error {
+	var firstFailure time.Time
+	for attempt := 1; ; attempt++ {
+		err := fn(ctx)
+		if err == nil {
+			if !firstFailure.IsZero() {
+				w.logf("[%s] %s: queue reachable again after %.1fs", w.ID, what, time.Since(firstFailure).Seconds())
+				st.QueueOutages++
+				st.QueueWaitSeconds += time.Since(firstFailure).Seconds()
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		if !queue.IsUnavailable(err) {
+			return err
+		}
+		if firstFailure.IsZero() {
+			firstFailure = time.Now()
+			w.logf("[%s] %s: queue unreachable, retrying for up to %s: %v", w.ID, what, w.QueueGrace, err)
+		}
+		if time.Since(firstFailure) > w.QueueGrace {
+			return fmt.Errorf("%s: queue unreachable for %s: %w", what, w.QueueGrace, err)
+		}
+		wait := queue.Backoff(attempt, 100*time.Millisecond, 2*time.Second, w.rnd())
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+
 // reapLoop returns expired leases to the queue until the worker stops.
 func (w *Worker) reapLoop(ctx context.Context, stop <-chan struct{}) {
 	t := time.NewTicker(w.ReapEvery)
@@ -198,7 +280,10 @@ func (w *Worker) reapLoop(ctx context.Context, stop <-chan struct{}) {
 		case <-t.C:
 			requeued, dead, err := w.Q.Reap(ctx)
 			if err != nil {
-				if ctx.Err() == nil {
+				// An unreachable queue is logged by whichever call noticed
+				// first; the reaper ticking against a closed socket every
+				// few seconds would bury that in noise.
+				if ctx.Err() == nil && !queue.IsUnavailable(err) {
 					w.logf("[%s] reaper: %v", w.ID, err)
 				}
 				continue
@@ -233,7 +318,7 @@ func (w *Worker) runFinished(ctx context.Context) (bool, error) {
 // The heartbeat cancels the work's context if the lease is lost. That is the
 // point: a worker that has been declared dead should stop burning CPU on a
 // result it will not be allowed to commit.
-func (w *Worker) execute(ctx context.Context, l *queue.Lease) error {
+func (w *Worker) execute(ctx context.Context, l *queue.Lease, stats *Stats) error {
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -248,13 +333,26 @@ func (w *Worker) execute(ctx context.Context, l *queue.Lease) error {
 			case <-workCtx.Done():
 				return
 			case <-t.C:
-				if err := w.Q.Heartbeat(workCtx, l, w.Lease); err != nil {
-					if workCtx.Err() == nil {
-						hbErr = err
-						cancel()
-					}
-					return
+				err := w.Q.Heartbeat(workCtx, l, w.Lease)
+				if err == nil {
+					continue
 				}
+				// An unreachable queue is not a lost lease. The lease in the
+				// table is still valid until it expires, and the reaper
+				// cannot take it while it cannot reach the table either, so
+				// the right move is to keep working and try again. Giving up
+				// here used to throw away every in-flight encode whenever
+				// Postgres restarted.
+				if queue.IsUnavailable(err) && workCtx.Err() == nil && time.Now().Before(l.Expires) {
+					w.logf("[%s] heartbeat unreachable, %.1fs of lease left: %v",
+						w.ID, time.Until(l.Expires).Seconds(), err)
+					continue
+				}
+				if workCtx.Err() == nil {
+					hbErr = err
+					cancel()
+				}
+				return
 			}
 		}
 	}()
@@ -275,7 +373,12 @@ func (w *Worker) execute(ctx context.Context, l *queue.Lease) error {
 			return ctx.Err()
 		}
 		backoff := queue.Backoff(l.Attempt, time.Second, 30*time.Second, w.rnd())
-		dead, ferr := w.Q.Fail(ctx, l, err, backoff)
+		var dead bool
+		ferr := w.retrying(ctx, "fail", stats, func(ctx context.Context) error {
+			var e error
+			dead, e = w.Q.Fail(ctx, l, err, backoff)
+			return e
+		})
 		if ferr != nil {
 			return ferr
 		}
@@ -284,7 +387,12 @@ func (w *Worker) execute(ctx context.Context, l *queue.Lease) error {
 		}
 		return err
 	}
-	return w.Q.Complete(ctx, l, result)
+	// Committing is worth retrying hard: the work is done and paid for, and
+	// an outage here would otherwise discard a finished encode and make
+	// another worker redo it.
+	return w.retrying(ctx, "commit", stats, func(ctx context.Context) error {
+		return w.Q.Complete(ctx, l, result)
+	})
 }
 
 func short(key string) string {

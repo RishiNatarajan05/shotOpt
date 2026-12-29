@@ -27,6 +27,31 @@ PLOTS        ?= $(ARTIFACTS)/plots
 GRID_JOBS    ?= 2
 PY_PLOT      := $(if $(wildcard .venv/bin/python),./.venv/bin/python,python3)
 SELECTION    ?= $(ARTIFACTS)/selection.json
+
+# Phase 5 chaos batch. The clip and grid are smaller than the study's, because
+# twenty runs have to redo real encode work and the full grid would take most
+# of a day; configs/chaos.json records why and what is unchanged.
+CHAOS_CONFIG     ?= configs/chaos.json
+CHAOS_START      ?= 0
+CHAOS_FRAMES     ?= 480
+CHAOS_CLIP       ?= work/sources/chaos_f$(CHAOS_START)+$(CHAOS_FRAMES).mkv
+CHAOS_ARTIFACTS  ?= work/chaos
+CHAOS_REPORT     ?= $(CHAOS_ARTIFACTS)/chaos-report.json
+CHAOS_PLOT       ?= $(CHAOS_ARTIFACTS)/recovery.png
+CHAOS_RUNS       ?= 20
+CHAOS_SEED       ?= 1
+CHAOS_WORKERS    ?= 4
+# A short lease keeps recovery fast enough to measure many times. The study's
+# own runs use the config default; this is a test setting, not a recommendation.
+CHAOS_LEASE      ?= 15
+CHAOS_KILLS      ?= 2
+CHAOS_PAUSES     ?= 1
+CHAOS_DB_OUTAGES ?= 1
+# Longer than one reap interval, or the outage can finish without a single
+# query having been in flight and the run looks robust when it was lucky.
+CHAOS_DB_DOWN    ?= 8
+CHAOS_WINDOW     ?= 100
+CHAOS_FLAGS      ?= -keep-going
 HLS          ?= $(ARTIFACTS)/hls
 TARGET_VMAF  ?=
 
@@ -182,6 +207,36 @@ watch: build
 test-postgres:
 	go test -tags postgres -count=1 ./internal/queue/
 
+# ---------------------------------------------------------------- phase 5
+
+## chaos-clip: cut the short clip the chaos batch runs on
+chaos-clip:
+	./scripts/chaos_clip.sh --src "$(CLIP)" --start-frame $(CHAOS_START) --frames $(CHAOS_FRAMES)
+
+## chaos-detect: detect shots on the chaos clip
+chaos-detect: build
+	@test -s "$(CHAOS_CLIP)" || { echo "missing $(CHAOS_CLIP); run 'make chaos-clip' first"; exit 1; }
+	./$(BIN) detect -config $(CHAOS_CONFIG) -input "$(CHAOS_CLIP)" -v
+
+## chaos-baseline: clean run whose selection every chaos run must reproduce
+chaos-baseline: build
+	./$(BIN) chaos-baseline -config $(CHAOS_CONFIG) -workers $(CHAOS_WORKERS) -lease $(CHAOS_LEASE)
+
+## chaos: run the seeded chaos batch and check the invariants after each run
+chaos: build
+	./$(BIN) chaos -config $(CHAOS_CONFIG) -runs $(CHAOS_RUNS) -seed $(CHAOS_SEED) \
+		-workers $(CHAOS_WORKERS) -lease $(CHAOS_LEASE) \
+		-kills $(CHAOS_KILLS) -pauses $(CHAOS_PAUSES) \
+		-db-restarts $(CHAOS_DB_OUTAGES) -db-down $(CHAOS_DB_DOWN) \
+		-window $(CHAOS_WINDOW) $(CHAOS_FLAGS)
+
+## chaos-report: summarize the batch and plot the recovery distribution
+chaos-report:
+	$(PY_PLOT) python/chaos_report.py --report $(CHAOS_REPORT) --plot $(CHAOS_PLOT)
+
+## chaos-all: cut the clip, detect, build the baseline, run the batch, report
+chaos-all: chaos-clip chaos-detect chaos-baseline chaos chaos-report
+
 ## sample: PHASE 0 ACCEPTANCE - encode 5 s with SVT-AV1 and print its VMAF
 sample: build
 	@test -s "$(CLIP)" || { echo "missing $(CLIP); run 'make source' first"; exit 1; }
@@ -226,5 +281,6 @@ distclean: clean
 	grid grid-dry grid-status grid-list plots \
 	optimize optimize-list package bdrate results serve \
 	run run-fresh run-force worker status watch test-postgres \
+	chaos-clip chaos-detect chaos-baseline chaos chaos-report chaos-all \
 	detect shots shots-list contact-sheet contact-sheet-review \
 	sample sample-json db-up db-down db-reset venv clean distclean

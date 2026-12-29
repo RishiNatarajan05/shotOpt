@@ -347,17 +347,21 @@ func cmdWorker(ctx context.Context, argv []string) error {
 	}
 
 	st, err := w.Run(ctx)
-	if err != nil {
-		return err
-	}
+	// The summary is printed even when Run failed: a worker that gave up
+	// because the queue stayed unreachable did real work first, and losing
+	// that count would make a chaos run harder to explain than it needs to be.
 	if !*quiet {
 		fmt.Printf("[%s] done: %d claimed, %d completed, %d failed, %d lost to a stale lease\n",
 			workerID, st.Claimed, st.Completed, st.Failed, st.Stale)
+		if st.QueueOutages > 0 {
+			fmt.Printf("[%s]   rode out %d queue outage(s), %.1f s waiting\n",
+				workerID, st.QueueOutages, st.QueueWaitSeconds)
+		}
 		for _, k := range sortedKeys(st.ByKind) {
 			fmt.Printf("[%s]   %-9s %4d jobs  %8.1f s\n", workerID, k, st.ByKind[k], st.Seconds[k])
 		}
 	}
-	return nil
+	return err
 }
 
 // ---------------------------------------------------------------- status

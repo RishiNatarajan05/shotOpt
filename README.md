@@ -181,9 +181,81 @@ to the single-machine run. That holds because the worker calls the same
 does, rather than reimplementing them.
 
 ```bash
-make test-postgres              # 23 queue integration tests against real Postgres
+make test-postgres              # queue integration tests against real Postgres
 make run-force WORKERS=8        # ignore the cache; what scaling runs will use
 ```
+
+### Breaking it on purpose
+
+Phase 5 kills workers with SIGKILL, freezes one past its lease, and takes
+Postgres down mid-run, then checks four invariants after every run:
+
+1. every job reaches a terminal state
+2. each job has at most one committed result
+3. no artifact is corrupt
+4. the final selections match a clean run, byte for byte
+
+```bash
+make chaos-all                  # cut clip, detect, clean baseline, 20 runs, report
+make chaos CHAOS_RUNS=1 CHAOS_SEED=7   # reproduce one run exactly
+```
+
+A seed fixes the whole fault schedule to the millisecond, so a failure is
+reproducible rather than something you wait to see again.
+
+**This found one real bug in the system and four in the harness.**
+
+- A worker treated any error from a queue call as fatal. The first run with an
+  eight-second Postgres outage ended with all four workers exited, 134 jobs
+  stranded in `ready`, and no selection written. Workers now tell an
+  unreachable queue apart from a queue that answered "no", and wait out the
+  former (D52).
+- The fault injector read the victim's leases before killing it, to time the
+  recovery, and gave up if that query failed. A kill scheduled inside a
+  database outage therefore never killed anything, while the report counted it
+  as fired (D59).
+- Faults fired from one loop, so a blocking fault delayed every later one, and
+  the log printed scheduled times rather than actual ones (D60).
+- The run deadline was not configurable, so the full-grid run was stopped by
+  the harness at 30 minutes and reported as an invariant failure. A timeout is
+  now reported as not-a-result -- but not excused, since a real hang also hits
+  the deadline, so the driver samples progress to tell a slow run from a
+  stalled one (D61).
+- Duration fields in the JSON report mixed milliseconds and nanoseconds, so
+  the summary read the lease as zero and called every recovery out of bounds.
+
+The harness bugs are listed with the same weight as the system one on purpose:
+a rig that reports a failure it caused itself wastes as much time as a real
+one, and a rig that reports success it did not earn wastes far more.
+
+Result: **20 of 20 runs passed every invariant.** 3540 jobs enqueued, 3540
+accepted completions, 0 failed, 0 dead. 37 of 40 kills caught a worker
+mid-job; recovery from a SIGKILL ran 8.6-29.1 s with a median of **15.7 s** at
+a 15 s lease, every sample inside the bound its own settings imply.
+
+The batch runs on a shorter clip and a smaller grid, because every run redoes
+real encode work -- a cached job finishes too fast for a SIGKILL to land
+inside one -- and twenty runs of the full grid would take most of a day. The
+queue, scheduler, worker and all four checks are the same code (D53). The
+result is confirmed once on the study's own 1374-job DAG:
+
+```
+    93.9s SIGKILL w1, holding 1 lease(s) with 19.9s left
+    93.9s w1 recovered in 21.20s
+   257.2s stopping postgres for 10.0s
+   268.1s postgres accepting connections again after 10.89s
+   269.8s SIGSTOP w3 for 36.1s (lease is 20.0s), holding 1 lease(s)
+   305.9s SIGCONT w3; its lease expired while it was frozen
+   867.3s SIGKILL w2, holding 1 lease(s) with 15.8s left
+   867.3s w2 recovered in 17.80s
+  ok  every_job_terminal / at_most_one_result_per_job / no_corrupt_artifact
+  ok  selections_match_clean_run   byte-identical (sha256 2d1e7306ade0)
+```
+
+1374 of 1374 done, 0 dead, and the selection is the same bytes Phase 3 wrote
+on one machine. So: single machine, distributed, and distributed while two
+workers are killed, Postgres disappears for eleven seconds and a third worker
+is frozen past its lease -- all the same output.
 
 ## Layout
 
@@ -198,10 +270,11 @@ internal/opt/        hulls, the Lagrangian optimizer, baselines, brute force
 internal/pack/       HLS packaging, including fMP4 timeline placement
 internal/queue/      Postgres job queue: claims, leases, fences, reaper
 internal/sched/      the job DAG and the worker that executes it
+internal/chaos/      fault injection, invariant checks, recovery timing
 internal/toolver/    exact tool versions, used in cache keys
-scripts/             source fetch
-configs/             default run configuration
-python/              shot detection, contact sheets, plots, BD-rate, tests
+scripts/             source fetch, chaos clip
+configs/             default and chaos run configuration
+python/              shot detection, contact sheets, plots, BD-rate, chaos report
 work/                downloaded sources and generated artifacts (gitignored)
 ```
 
@@ -214,8 +287,8 @@ work/                downloaded sources and generated artifacts (gitignored)
 | 2 | encode grid, VMAF scoring, content-addressed cache | done |
 | 3 | convex hull + Lagrangian optimiser, HLS packaging, BD-rate | done |
 | 4 | Postgres job DAG, leases, fencing tokens, retries | done |
-| 5 | chaos testing and invariant checks | next |
-| 6 | benchmarks across content types, full results | |
+| 5 | chaos testing and invariant checks | done |
+| 6 | benchmarks across content types, full results | next |
 
 ## License
 
